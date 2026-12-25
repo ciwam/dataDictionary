@@ -1,0 +1,75 @@
+# 全局设置
+output:
+  dir: ./out
+  single_file: false
+  title: 数据资产数据字典
+
+concurrency: 4
+
+mysql:
+  row_count_mode: estimate
+  exact_threshold: 1000000
+  workers: 4
+  query_timeout: 60
+
+mongo:
+  sample_mode: aggregate
+  sample_size: 200
+  sample_timeout: 30
+  expand_objects: true
+  max_depth: 3
+  sample_views: false
+  exact_count: false
+
+redis:
+  scan_count: 500
+  key_separator: ":"
+  prefix_depth: 1
+  sample_size: 10
+  full_stats: false
+  show_sample_value: false
+
+es:
+  grouping: none
+  with_templates: false
+  concurrency: 8
+  qps: 0
+  request_timeout: 30
+  include_system: false
+
+# 数据源列表（示例，实际使用请替换连接信息）
+sources:
+  - name: 核心业务库
+    type: mysql
+    host: 127.0.0.1
+    port: 3306
+    user: readonly
+    password: ${MYSQL_CORE_PASSWORD}
+    include_databases: []
+    exclude_databases: []
+    include_tables: []
+    exclude_tables: ["^tmp_", "_bak$"]
+
+  - name: 用户中心 MongoDB
+    type: mongo
+    url: mongodb://user:${MONGO_PASSWORD}@127.0.0.1:27017
+    auth_source: admin
+    exclude_databases: ["^(admin|local|config)$"]
+    exclude_tables: ["^system\\.", "^_tmp"]
+
+  - name: 缓存集群
+    type: redis
+    mode: standalone
+    host: 127.0.0.1
+    port: 6379
+    password: ${REDIS_PASSWORD}
+    db: -1
+    include_prefixes: []
+    exclude_prefixes: ["^tmp:.*"]
+
+  - name: 搜索集群
+    type: es
+    addresses: ["http://127.0.0.1:9200"]
+    user: elastic
+    password: ${ES_PASSWORD}
+    exclude_indices: ["^\\..*"]

@@ -1,0 +1,47 @@
+{{define "group_head"}}## {{.Label}}
+{{end}}
+{{define "db_head"}}### 库：{{.Name}}（{{len .Tables}} {{index .Extra "unit" | default "张表"}}）
+{{end}}
+{{define "table"}}#### {{.Name}}{{if .Comment}}（{{.Comment | esc | trunc 100}}）{{end}}{{if .Extra.type_badge}} `{{index .Extra "type_badge"}}`{{end}}
+
+{{if .Extra.meta_line}}{{index .Extra "meta_line"}}
+
+{{end}}| 字段名 | 类型 | 可空 | 默认值 | 键 | 注释 |
+|--------|------|:----:|--------|:--:|------|
+{{range .Columns}}| {{.Name | esc}} | {{.RawType | esc}} | {{nullableCell . | esc}} | {{defaultCell . | esc}} | {{keyFlag .}} | {{.Comment | esc | trunc 120}}{{if .Extra.multi_fields_note}}{{index .Extra "multi_fields_note" | esc}}{{end}} |
+{{end}}
+{{if .Indexes}}**索引：**
+{{template "indexes" .Indexes}}
+{{end}}{{if .Extra.fk_lines}}**外键：**
+{{index .Extra "fk_lines"}}
+{{end}}{{if .Extra.footer_line}}
+{{index .Extra "footer_line"}}
+{{end}}{{end}}
+{{define "indexes"}}| 索引名 | 列 | 类型 | 唯一 |
+|--------|----|------|:----:|
+{{range .}}| {{.Name | esc}} | {{.Columns | joinKey ", " | esc}} | {{.Method | esc}} | {{.Unique | yesno}}{{if .Extra.note}}（{{index .Extra "note" | esc}}）{{end}} |
+{{end}}{{end}}
+{{define "table_mongo"}}#### {{.Name}}{{if .Comment}}（{{.Comment | esc | trunc 100}}）{{end}}{{if .Extra.type_badge}} `{{index .Extra "type_badge"}}`{{end}}
+
+{{if .Extra.meta_line}}{{index .Extra "meta_line"}}
+
+{{end}}| 字段路径 | 类型 | 可空 | 默认值 | 键 | 注释 |
+|----------|------|:----:|--------|:--:|------|
+{{range .Columns}}| {{.Name | esc}} | {{.RawType | esc}} | {{nullableCell . | esc}} | {{defaultCell . | esc}} | {{keyFlag .}} | {{.Comment | esc | trunc 120}} |
+{{end}}
+{{if .Indexes}}**索引：**
+{{template "indexes" .Indexes}}
+{{end}}{{if .Extra.footer_line}}
+{{index .Extra "footer_line"}}
+{{end}}{{end}}
+{{define "table_redis"}}#### {{.Name}}{{if .Comment}}（{{.Comment | esc | trunc 100}}）{{end}}
+
+{{if .Extra.meta_line}}{{index .Extra "meta_line"}}
+
+{{end}}| 字段 | 推断类型 | 可空 | 说明 |
+|------|----------|:----:|------|
+{{range .Columns}}| {{.Name | esc}} | {{.RawType | esc}} | {{nullableCell . | esc}} | {{.Comment | esc | trunc 120}} |
+{{end}}
+{{if .Extra.footer_line}}
+{{index .Extra "footer_line"}}
+{{end}}{{end}}
