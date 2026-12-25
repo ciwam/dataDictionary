@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"strconv"
@@ -12,15 +13,15 @@ import (
 
 // Config 顶层配置。
 type Config struct {
-	Output           OutputConfig  `yaml:"output"`
-	EstimateRowCount bool          `yaml:"estimate_row_count"` // deprecated 旧键，等价 row_count_mode=off（false 时）
-	EstimateRowCountSet bool       `yaml:"-"` // estimate_row_count 键是否显式出现
-	Concurrency      int           `yaml:"concurrency"`
-	Mysql            MysqlDefaults `yaml:"mysql"`
-	Mongo            MongoDefaults `yaml:"mongo"`
-	Redis            RedisDefaults `yaml:"redis"`
-	ES               EsDefaults    `yaml:"es"`
-	Sources          []DataSource  `yaml:"sources"`
+	Output              OutputConfig  `yaml:"output"`
+	EstimateRowCount    bool          `yaml:"estimate_row_count"` // deprecated 旧键，等价 row_count_mode=off（false 时）
+	EstimateRowCountSet bool          `yaml:"-"`                  // estimate_row_count 键是否显式出现
+	Concurrency         int           `yaml:"concurrency"`
+	Mysql               MysqlDefaults `yaml:"mysql"`
+	Mongo               MongoDefaults `yaml:"mongo"`
+	Redis               RedisDefaults `yaml:"redis"`
+	ES                  EsDefaults    `yaml:"es"`
+	Sources             []DataSource  `yaml:"sources"`
 }
 
 type OutputConfig struct {
@@ -44,25 +45,40 @@ type MongoDefaults struct {
 	SampleMode    string `yaml:"sample_mode"`
 	SampleSize    int    `yaml:"sample_size"`
 	SampleTimeout int    `yaml:"sample_timeout"`
-	ExpandObjects bool   `yaml:"expand_objects"`
-	MaxDepth      int    `yaml:"max_depth"`
-	SampleViews   bool   `yaml:"sample_views"`
-	ExactCount    bool   `yaml:"exact_count"`
+	// 指针区分「未配置」（nil → 默认 true，§7.1：expand_objects 默认展开，
+	// object 节点展开为点路径列）与「显式 expand_objects: false」——普通 bool
+	// 零值为 false，会让最小配置静默丢失全部嵌套子字段
+	ExpandObjects *bool `yaml:"expand_objects"`
+	MaxDepth      int   `yaml:"max_depth"`
+	SampleViews   bool  `yaml:"sample_views"`
+	ExactCount    bool  `yaml:"exact_count"`
+}
+
+// ExpandObjectsOrDefault 嵌套对象展开开关；未配置时默认 true（§7.1）。
+func (m MongoDefaults) ExpandObjectsOrDefault() bool {
+	if m.ExpandObjects == nil {
+		return true
+	}
+	return *m.ExpandObjects
 }
 
 type RedisDefaults struct {
-	ScanCount       int    `yaml:"scan_count"`
-	KeySeparator    string `yaml:"key_separator"`
-	PrefixDepth     int    `yaml:"prefix_depth"`
-	SampleSize      int    `yaml:"sample_size"`
-	FullStats       bool   `yaml:"full_stats"`
-	ShowSampleValue bool   `yaml:"show_sample_value"`
+	ScanCount    int    `yaml:"scan_count"`
+	KeySeparator string `yaml:"key_separator"`
+	PrefixDepth  int    `yaml:"prefix_depth"`
+	SampleSize   int    `yaml:"sample_size"`
+	// full_stats / show_sample_value：§7.1 预留键，当前未实现对应行为
+	// （采集层不读取）；保留键名以维持配置兼容，启用前无任何效果
+	FullStats       bool `yaml:"full_stats"`
+	ShowSampleValue bool `yaml:"show_sample_value"`
 }
 
 type EsDefaults struct {
-	Grouping       string  `yaml:"grouping"`
+	Grouping    string `yaml:"grouping"`
+	Concurrency int    `yaml:"concurrency"`
+	// with_templates / qps：§7.1 预留键，当前未实现对应行为
+	// （采集层不读取）；保留键名以维持配置兼容，启用前无任何效果
 	WithTemplates  bool    `yaml:"with_templates"`
-	Concurrency    int     `yaml:"concurrency"`
 	QPS            float64 `yaml:"qps"`
 	RequestTimeout int     `yaml:"request_timeout"`
 	IncludeSystem  bool    `yaml:"include_system"`
@@ -99,7 +115,9 @@ type DataSource struct {
 	SentinelUsername string   `yaml:"sentinel_username"`
 	SentinelPassword string   `yaml:"sentinel_password"`
 	Addrs            []string `yaml:"addrs"`
-	DB               int      `yaml:"db"`
+	// DB 指针区分「未配置」（nil → 默认 -1 遍历所有 db，§5.1/§7.1）与
+	// 「显式 db: 0」（只采 db0）
+	DB               *int     `yaml:"db"`
 	ScanMatch        string   `yaml:"scan_match"`
 	IncludePrefixes  []string `yaml:"include_prefixes"`
 	ExcludePrefixes  []string `yaml:"exclude_prefixes"`
@@ -141,30 +159,35 @@ func EnvPassword(ds DataSource, index int) string {
 	return b.String()
 }
 
-// Load 读取 YAML 配置文件：解析 → ${VAR} 展开 → 默认值填充 → 校验 → 密码回落。
+// Load 读取 YAML 配置文件：解析 → 配置树 ${VAR} 展开 → 默认值填充 → 校验 → 密码回落。
+// ${VAR} 展开在 YAML 解析后对配置树统一遍历执行（§7.1）：值中含 YAML 结构
+// 字符（# 开头、': '、引号、换行）时不会破坏文档结构，注释中的占位符不展开。
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
-	expanded, err := ExpandEnv(string(data))
+	// 先解析原始文本：记录顶层键是否显式出现，并对配置树做 ${VAR} 展开
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	estimateSet := topLevelKeyPresent(&root, "estimate_row_count")
+	if err := expandNode(&root); err != nil {
+		return nil, err
+	}
+	// 展开后重新序列化，严格模式解码进 Config（未知键仍报错）
+	d, err := yaml.Marshal(&root)
 	if err != nil {
 		return nil, err
 	}
-	dec := yaml.NewDecoder(strings.NewReader(expanded))
+	dec := yaml.NewDecoder(bytes.NewReader(d))
 	dec.KnownFields(true)
 	cfg := &Config{}
 	if err := dec.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	// 检测 estimate_row_count 键是否显式出现（deprecated 键的三态处理）
-	for _, line := range strings.Split(expanded, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "estimate_row_count:") {
-			cfg.EstimateRowCountSet = true
-			break
-		}
-	}
+	cfg.EstimateRowCountSet = estimateSet
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -178,6 +201,76 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// topLevelKeyPresent 判断顶层 mapping 是否显式出现某键（基于原始文档，
+// 不受展开影响）。
+func topLevelKeyPresent(root *yaml.Node, key string) bool {
+	if root == nil || root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
+		return false
+	}
+	m := root.Content[0]
+	if m.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return true
+		}
+	}
+	return false
+}
+
+// expandNode 递归遍历配置树，对每个字符串标量执行 ${VAR} 展开。
+func expandNode(n *yaml.Node) error {
+	if n == nil {
+		return nil
+	}
+	switch n.Kind {
+	case yaml.DocumentNode:
+		// yaml.Unmarshal 进 yaml.Node 得到的根是 DocumentNode，配置 mapping
+		// 挂在 Content[0]；缺此分支时整棵树从未被遍历，${VAR} 展开静默失效
+		if len(n.Content) == 0 {
+			return nil
+		}
+		return expandNode(n.Content[0])
+	case yaml.ScalarNode:
+		if n.Tag == "!!str" && strings.Contains(n.Value, "${") {
+			v, err := ExpandEnv(n.Value)
+			if err != nil {
+				return err
+			}
+			n.Value = v
+			// 清除 Tag 与引号样式：展开值可能是数字/布尔（如 port: ${PORT}）。
+			// 只清 Tag 不够——带引号的占位符（port: "${PORT}"）解析后 Style 仍是
+			// DoubleQuoted/SingleQuotedStyle，重序列化按引号输出 port: "6380"，
+			// 严格解码进 int 字段报 "cannot unmarshal !!str `6380` into int"；
+			// 两者都清空后 yaml 按 YAML 1.2 重推类型（含结构字符的字符串值会被
+			// 自动加引号，字符串字段不受影响）
+			n.Tag = ""
+			n.Style = 0
+			// 展开结果为 null 形态（空串/字面 null/~）时按字符串保留：否则重推为
+			// YAML null 标量，解码进 string 字段得到空串、配置值被静默丢弃（如
+			// password 丢失后还会错误触发 DATADICT_<NAME>_PASSWORD 回落）
+			switch v {
+			case "", "null", "Null", "NULL", "~":
+				n.Tag = "!!str"
+			}
+		}
+	case yaml.MappingNode:
+		for _, c := range n.Content {
+			if err := expandNode(c); err != nil {
+				return err
+			}
+		}
+	case yaml.SequenceNode:
+		for _, c := range n.Content {
+			if err := expandNode(c); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Config) applyDefaults() {
@@ -195,9 +288,7 @@ func (c *Config) applyDefaults() {
 	if c.EstimateRowCountSet && !c.EstimateRowCount {
 		m.RowCountMode = "off"
 	}
-	if m.RowCountMode != "estimate" && m.RowCountMode != "exact" && m.RowCountMode != "off" {
-		m.RowCountMode = "estimate"
-	}
+	// 非法的非空值留给 validate() 报错，不在此静默改写（否则配置错误被吞掉）
 	if m.ExactThreshold <= 0 {
 		m.ExactThreshold = 1000000
 	}
@@ -221,6 +312,13 @@ func (c *Config) applyDefaults() {
 		mg.MaxDepth = 3
 	}
 	r := &c.Redis
+	// §5.1/§7.1：db 未配置默认 -1（遍历所有 db index），与显式 db: 0 区分
+	for i := range c.Sources {
+		if c.Sources[i].Type == "redis" && c.Sources[i].DB == nil {
+			v := -1
+			c.Sources[i].DB = &v
+		}
+	}
 	if r.ScanCount <= 0 {
 		r.ScanCount = 500
 	}
@@ -272,8 +370,20 @@ func (c *Config) validate() error {
 			if ds.Mode == "" {
 				ds.Mode = "standalone"
 			}
-			if ds.Mode == "sentinel" && ds.MasterName == "" {
-				return fmt.Errorf("config: redis 数据源 %q sentinel 模式必须配置 master_name", ds.Name)
+			if ds.Mode == "sentinel" {
+				if ds.MasterName == "" {
+					return fmt.Errorf("config: redis 数据源 %q sentinel 模式必须配置 master_name", ds.Name)
+				}
+				// sentinel 节点地址缺失时 go-redis 不报错、运行期才逐操作失败，
+				// 与 standalone 空地址同口径在配置期拦截
+				if ds.URL == "" && ds.Host == "" && len(ds.Addrs) == 0 {
+					return fmt.Errorf("config: redis 数据源 %q sentinel 模式需要配置 addrs（sentinel 地址列表）", ds.Name)
+				}
+			}
+			// standalone/cluster 必须有地址：url / host / addrs 至少一项
+			// （否则 newClient 越界；配置期报错优于运行期 panic）
+			if ds.URL == "" && ds.Host == "" && len(ds.Addrs) == 0 {
+				return fmt.Errorf("config: redis 数据源 %q 需要配置 url、host 或 addrs 之一", ds.Name)
 			}
 		case "es":
 			if len(ds.Addresses) == 0 {
@@ -288,6 +398,17 @@ func (c *Config) validate() error {
 	}
 	if v := c.Mongo.SampleMode; v != "aggregate" && v != "find" {
 		return fmt.Errorf("config: mongo.sample_mode %q 非法（aggregate|find）", v)
+	}
+	// 数据源级覆盖键同样校验：拼写错误不应静默落入 find 分支采样，
+	// row_count_mode 拼写错误也不应静默按 estimate 处理
+	for i := range c.Sources {
+		ds := &c.Sources[i]
+		if v := ds.SampleMode; v != "" && v != "aggregate" && v != "find" {
+			return fmt.Errorf("config: 数据源 %q 的 sample_mode %q 非法（aggregate|find）", ds.Name, v)
+		}
+		if v := ds.RowCountMode; v != "" && v != "estimate" && v != "exact" && v != "off" {
+			return fmt.Errorf("config: 数据源 %q 的 row_count_mode %q 非法（estimate|exact|off）", ds.Name, v)
+		}
 	}
 	if g := c.ES.Grouping; g != "none" && g != "alias" && g != "prefix" {
 		return fmt.Errorf("config: es.grouping %q 非法（none|alias|prefix）", g)

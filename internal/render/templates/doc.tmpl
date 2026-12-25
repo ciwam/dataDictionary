@@ -1,14 +1,25 @@
 {{define "group_head"}}## {{.Label}}
 {{end}}
 {{define "db_head"}}### 库：{{.Name}}（{{len .Tables}} {{index .Extra "unit" | default "张表"}}）
-{{end}}
-{{define "table"}}#### {{.Name}}{{if .Comment}}（{{.Comment | esc | trunc 100}}）{{end}}{{if .Extra.type_badge}} `{{index .Extra "type_badge"}}`{{end}}
+
+{{if .Comment}}{{.Comment | esc}}
+
+{{end}}{{if index .Extra "cluster_nodes"}}> 集群拓扑：{{index .Extra "cluster_nodes"}}
+
+{{end}}{{if index .Extra "used_memory"}}> 内存使用：{{index .Extra "used_memory"}} 字节
+
+{{end}}{{if index .Extra "es_version"}}> ES 版本：{{index .Extra "es_version"}}
+
+{{end}}{{if index .Extra "incomplete"}}> ⚠️ 统计不完整：{{index .Extra "incomplete"}}
+
+{{end}}{{end}}
+{{define "table"}}#### {{.Name}}{{if .Comment}}（{{.Comment | esc | trunc 100}}）{{end}}{{if .Extra.type_badge}} `{{index .Extra "type_badge"}}`{{end}}{{if index .Extra "aliases"}}〔别名: {{index .Extra "aliases"}}〕{{end}}{{if index .Extra "dynamic"}}〔dynamic: {{index .Extra "dynamic"}}〕{{end}}
 
 {{if .Extra.meta_line}}{{index .Extra "meta_line"}}
 
 {{end}}| 字段名 | 类型 | 可空 | 默认值 | 键 | 注释 |
 |--------|------|:----:|--------|:--:|------|
-{{range .Columns}}| {{.Name | esc}} | {{.RawType | esc}} | {{nullableCell . | esc}} | {{defaultCell . | esc}} | {{keyFlag .}} | {{.Comment | esc | trunc 120}}{{if .Extra.multi_fields_note}}{{index .Extra "multi_fields_note" | esc}}{{end}} |
+{{range .Columns}}| {{.Name | esc}} | {{.RawType | esc}} | {{nullableCell . | esc}} | {{defaultCell . | esc}} | {{keyFlag .}} | {{.Comment | esc | trunc 120}}{{if .Extra.multi_fields_note}}；{{index .Extra "multi_fields_note" | esc}}{{end}} |
 {{end}}
 {{if .Indexes}}**索引：**
 {{template "indexes" .Indexes}}
@@ -21,13 +32,15 @@
 |--------|----|------|:----:|
 {{range .}}| {{.Name | esc}} | {{.Columns | joinKey ", " | esc}} | {{.Method | esc}} | {{.Unique | yesno}}{{if .Extra.note}}（{{index .Extra "note" | esc}}）{{end}} |
 {{end}}{{end}}
-{{define "table_mongo"}}#### {{.Name}}{{if .Comment}}（{{.Comment | esc | trunc 100}}）{{end}}{{if .Extra.type_badge}} `{{index .Extra "type_badge"}}`{{end}}
+{{define "table_mongo"}}#### {{.Name}}{{if .Comment}}（{{.Comment | esc | trunc 100}}）{{end}}{{if .Extra.type_badge}} `{{index .Extra "type_badge"}}`{{end}}{{if index .Extra "validator"}}〔校验器：{{index .Extra "validator"}}{{if index .Extra "validation_level"}}，级别 {{index .Extra "validation_level"}}{{end}}{{if index .Extra "validation_action"}}，动作 {{index .Extra "validation_action"}}{{end}}〕{{end}}
 
 {{if .Extra.meta_line}}{{index .Extra "meta_line"}}
 
+{{end}}{{if index .Extra "validator_json"}}{{index .Extra "validator_json"}}
+
 {{end}}| 字段路径 | 类型 | 可空 | 默认值 | 键 | 注释 |
 |----------|------|:----:|--------|:--:|------|
-{{range .Columns}}| {{.Name | esc}} | {{.RawType | esc}} | {{nullableCell . | esc}} | {{defaultCell . | esc}} | {{keyFlag .}} | {{.Comment | esc | trunc 120}} |
+{{range .Columns}}| {{.Name | mongoPath | esc}} | {{.RawType | esc}} | {{nullableCell . | esc}} | {{defaultCell . | esc}} | {{keyFlag .}} | {{.Comment | esc | trunc 120}}{{if index .Extra "occurrence"}}（出现率 {{index .Extra "occurrence"}}）{{end}} |
 {{end}}
 {{if .Indexes}}**索引：**
 {{template "indexes" .Indexes}}

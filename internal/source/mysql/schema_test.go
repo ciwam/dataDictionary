@@ -33,7 +33,7 @@ func TestGroupIndexes(t *testing.T) {
 		{Table: "orders", IndexName: "idx_a_b", NonUnique: 1, Seq: 2, Column: "b", IndexType: "BTREE"},
 		{Table: "orders", IndexName: "idx_desc", NonUnique: 1, Seq: 1, Column: "c", Collation: nullStr("D"), IndexType: "BTREE"},
 	}
-	got := groupIndexes(rows)
+	got := groupIndexes(rows, false)
 	idxs := got["orders"]
 	if len(idxs) != 3 {
 		t.Fatalf("want 3 indexes, got %d", len(idxs))
@@ -46,6 +46,17 @@ func TestGroupIndexes(t *testing.T) {
 	}
 	if idxs[2].Columns[0] != "c (DESC)" {
 		t.Errorf("desc index wrong: %+v", idxs[2])
+	}
+}
+
+// 5.7 实例上 COLLATION='D' 仅是 DDL 标记（实际仍升序），标注须加注说明（§3.1）
+func TestGroupIndexesV57(t *testing.T) {
+	rows := []rawIndexRow{
+		{Table: "orders", IndexName: "idx_desc", NonUnique: 1, Seq: 1, Column: "c", Collation: nullStr("D"), IndexType: "BTREE"},
+	}
+	got := groupIndexes(rows, true)
+	if got["orders"][0].Columns[0] != "c (DESC?声明降序，5.7 实际升序)" {
+		t.Errorf("5.7 desc annotation wrong: %+v", got["orders"][0].Columns)
 	}
 }
 
@@ -84,25 +95,6 @@ func TestDeriveKeyFlags(t *testing.T) {
 	}
 }
 
-func TestIsAtLeast(t *testing.T) {
-	cases := []struct {
-		v    string
-		maj, min, patch int
-		want bool
-	}{
-		{"8.0.30", 5, 7, 6, true},
-		{"5.7.40", 5, 7, 6, true},
-		{"5.7.5", 5, 7, 6, false},
-		{"5.6.51", 5, 7, 6, false},
-	}
-	for _, c := range cases {
-		if got := isAtLeast(c.v, c.maj, c.min, c.patch); got != c.want {
-			t.Errorf("isAtLeast(%q) = %v, want %v", c.v, got, c.want)
-		}
-	}
-}
-
-func strPtr(s string) *string { return &s }
 func nullStr(s string) sql.NullString {
 	return sql.NullString{String: s, Valid: true}
 }

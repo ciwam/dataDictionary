@@ -1,9 +1,12 @@
 package mongo
 
 import (
+	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/bson"
+
+	"datadict/internal/model"
 )
 
 func TestFlattenBasic(t *testing.T) {
@@ -15,8 +18,8 @@ func TestFlattenBasic(t *testing.T) {
 		"ok":    true,
 		"tags":  bson.A{"a", "b"},
 		"address": bson.M{
-			"city":    "SH",
-			"geo":     bson.M{"lat": float64(1), "lng": float64(2)},
+			"city": "SH",
+			"geo":  bson.M{"lat": float64(1), "lng": float64(2)},
 		},
 		"items": bson.A{bson.M{"sku": "s1", "qty": int32(1)}},
 	}
@@ -75,7 +78,7 @@ func TestStatsToColumns(t *testing.T) {
 		"tags":     {Path: "tags", Types: map[BSONType]int64{bsonArray: 2}, Count: 2, Extra: map[string]string{"kind": "array"}},
 		"tags[]":   {Path: "tags[]", Types: map[BSONType]int64{bsonString: 3}, Count: 3, Extra: map[string]string{}},
 	}
-	cols := statsToColumns(stats, 2, map[string]schemaField{}, nil)
+	cols := statsToColumns(stats, 2, map[string]schemaField{}, nil, 3, nil)
 	byName := map[string]Col{}
 	for _, c := range cols {
 		byName[c.Name] = Col{RawType: c.RawType, Nullable: c.Nullable, PK: c.PrimaryKey}
@@ -106,4 +109,44 @@ func keys(m map[string]*FieldStat) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+func TestStatsToColumnsKeyFlags(t *testing.T) {
+	stats := map[string]*FieldStat{
+		"_id":   {Path: "_id", Types: map[BSONType]int64{bsonOID: 1}, Count: 1, Extra: map[string]string{}},
+		"email": {Path: "email", Types: map[BSONType]int64{bsonString: 1}, Count: 1, Extra: map[string]string{}},
+	}
+	cols := statsToColumns(stats, 1, map[string]schemaField{}, nil, 3, map[string]bool{"email": true})
+	byName := map[string]string{}
+	for _, c := range cols {
+		byName[c.Name] = c.Extra[model.ExtraKey]
+	}
+	if byName["_id"] != "PK" {
+		t.Errorf("_id key flag = %q, want PK", byName["_id"])
+	}
+	if byName["email"] != "UK" {
+		t.Errorf("email key flag = %q, want UK", byName["email"])
+	}
+}
+
+func TestFlattenFoldCommentDepth(t *testing.T) {
+	doc := bson.M{"l1": bson.M{"l2": bson.M{"l3": bson.M{"l4": "deep"}}}}
+	stats := map[string]*FieldStat{}
+	flatten("", doc, stats, 0, 5, true)
+	// maxDepth=5 时 l2 展开到 l3/l4，无折叠；用 maxDepth=1 验证折叠注释引用真实深度
+	stats2 := map[string]*FieldStat{}
+	flatten("", doc, stats2, 0, 1, true)
+	cols := statsToColumns(stats2, 1, map[string]schemaField{}, nil, 1, nil)
+	found := false
+	for _, c := range cols {
+		if c.Name == "l1.l2" {
+			found = true
+			if !strings.Contains(c.Comment, "嵌套超过 1 层") {
+				t.Errorf("fold comment should reference maxDepth=1: %q", c.Comment)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("l1.l2 not folded: %v", cols)
+	}
 }

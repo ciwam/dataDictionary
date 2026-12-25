@@ -59,40 +59,16 @@ func isRemovedRune(r rune) bool {
 	// 核心是全角括号 FF08-FF09、全角冒号 FF1A 等常见中文标点）
 	switch {
 	case r >= 0xFF01 && r <= 0xFF0F, // ！＂＃＄％＆＇（）＊＋，－．／
-		r >= 0xFF1A && r <= 0xFF20, // ：；＜＝＞？＠
-		r >= 0xFF3B && r <= 0xFF40, // ［＼］＾＿｀
-		r >= 0xFF5B && r <= 0xFF65, // ｛｜｝～
+		r >= 0xFF1A && r <= 0xFF20,                // ：；＜＝＞？＠
+		r >= 0xFF3B && r <= 0xFF40,                // ［＼］＾＿｀
+		r >= 0xFF5B && r <= 0xFF65,                // ｛｜｝～
 		r == 0x3000 || r == 0x3001 || r == 0x3002, // 全角空格、、。
-		r >= 0x3008 && r <= 0x3011, // 《〉〈〉【】
-		r >= 0x2018 && r <= 0x201F, // 引号
+		r >= 0x3008 && r <= 0x3011,                // 《〉〈〉【】
+		r >= 0x2018 && r <= 0x201F,                // 引号
 		r == 0x00B7 || r == 0x2026 || r == 0x2014 || r == 0x2013:
 		return true
 	}
 	return false
-}
-
-// slugUniq 去重 slug：重名追加 -1、-2…
-type slugUniq struct {
-	seen map[string]int
-}
-
-func newSlugUniq() *slugUniq {
-	return &slugUniq{seen: map[string]int{}}
-}
-
-func (u *slugUniq) slug(s string) string {
-	base := githubSlug(s)
-	if base == "" {
-		base = "section"
-	}
-	n, ok := u.seen[base]
-	if !ok {
-		u.seen[base] = 0
-		return base
-	}
-	n++
-	u.seen[base] = n
-	return fmt.Sprintf("%s-%d", base, n)
 }
 
 // SourceGroup 按数据源聚合的分组（渲染输入）。
@@ -166,4 +142,17 @@ func fileNameSlug(name string, index int) string {
 		return fmt.Sprintf("source-%d", index+1)
 	}
 	return strings.Trim(s, "-")
+}
+
+// mongoDisplayPath Mongo 字段路径展示：indent=true 时按路径深度（以 '.' 与
+// 数组层 [] 计）渲染树形缩进前缀，保留完整路径便于检索。
+func mongoDisplayPath(indent bool, name string) string {
+	if !indent {
+		return name
+	}
+	depth := strings.Count(name, ".") + strings.Count(name, "[]")
+	if depth == 0 {
+		return name
+	}
+	return strings.Repeat("　", depth) + "└ " + name
 }

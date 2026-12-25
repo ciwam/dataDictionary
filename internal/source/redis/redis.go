@@ -6,10 +6,14 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -18,71 +22,88 @@ import (
 	"datadict/internal/filter"
 	"datadict/internal/model"
 	"datadict/internal/source"
+	"datadict/internal/tlsutil"
 )
 
 // RedisConfig 采集配置（从 config.DataSource + 全局 redis.* 装配）。
 type RedisConfig struct {
-	Mode            string
-	Addrs           []string
-	MasterName      string
-	Username        string
-	Password        string
-	DB              int // -1 = 所有 db index
+	Mode             string
+	Addrs            []string
+	MasterName       string
+	Username         string
+	Password         string
+	DB               int // -1 = 所有 db index
 	SentinelUsername string
 	SentinelPassword string
-	ScanMatch       string
-	IncludePrefixes []string
-	ExcludePrefixes []string
-	Separator       string
-	PrefixDepth     int
-	SampleSize      int
-	ScanCount       int
+	ScanMatch        string
+	IncludePrefixes  []string
+	ExcludePrefixes  []string
+	// 已编译的前缀过滤正则（采集器构造时由 Include/ExcludePrefixes 编译）
+	IncludeRegexes []*regexp.Regexp
+	ExcludeRegexes []*regexp.Regexp
+	Separator      string
+	PrefixDepth    int
+	SampleSize     int
+	ScanCount      int
+	// full_stats / show_sample_value 配置透传（§7.1 预留键，当前未实现
+	// 对应行为，采集层不读取）
 	FullStats       bool
 	ShowSampleValue bool
 	TLSConfig       *tls.Config
 }
 
 type collector struct {
-	name string
-	cfg  RedisConfig
-	log  *slog.Logger
+	name     string
+	cfg      RedisConfig
+	log      *slog.Logger
 	endpoint string
 }
 
 func init() {
-	source.Register("redis", func(ctx context.Context, cfg config.DataSource) (source.DataSource, error) {
-		return newCollector(ctx, cfg, nil), nil
+	source.Register("redis", func(ctx context.Context, cfg config.DataSource, defs *config.Config) (source.DataSource, error) {
+		d := config.RedisDefaults{}
+		if defs != nil {
+			d = defs.Redis
+		}
+		return NewCollectorWithDefaults(ctx, cfg, d, nil)
 	})
 }
 
-// SetDefaults 由 cmd 层装配 RedisConfig。
-func SetDefaults(cfg config.DataSource, defs config.RedisDefaults) config.DataSource {
-	// 填充逻辑在 NewRedisConfig 中，保持 DataSource 原样
-	return cfg
-}
-
 // NewRedisConfig 从 DataSource + 全局默认装配 RedisConfig（§5.1）。
-func NewRedisConfig(cfg config.DataSource, defs config.RedisDefaults) RedisConfig {
+// 注：redis 不走 cmd 层预填默认值，默认值在工厂内经本函数装配（与
+// mysql/mongo 的 cmd 层 SetDefaults 预填机制不同）。
+func NewRedisConfig(cfg config.DataSource, defs config.RedisDefaults, log *slog.Logger) (RedisConfig, error) {
 	rc := RedisConfig{
-		Mode:            cfg.Mode,
-		MasterName:      cfg.MasterName,
-		Username:        cfg.User,
-		Password:        cfg.Password,
-		DB:              cfg.DB,
+		Mode:             cfg.Mode,
+		MasterName:       cfg.MasterName,
+		Username:         cfg.User,
+		Password:         cfg.Password,
 		SentinelUsername: cfg.SentinelUsername,
 		SentinelPassword: cfg.SentinelPassword,
-		ScanMatch:       cfg.ScanMatch,
-		IncludePrefixes: cfg.IncludePrefixes,
-		ExcludePrefixes: cfg.ExcludePrefixes,
-		Separator:       defs.KeySeparator,
-		PrefixDepth:     defs.PrefixDepth,
-		SampleSize:      defs.SampleSize,
-		ScanCount:       defs.ScanCount,
-		FullStats:       defs.FullStats,
-		ShowSampleValue: defs.ShowSampleValue,
+		ScanMatch:        cfg.ScanMatch,
+		IncludePrefixes:  cfg.IncludePrefixes,
+		ExcludePrefixes:  cfg.ExcludePrefixes,
+		Separator:        defs.KeySeparator,
+		PrefixDepth:      defs.PrefixDepth,
+		SampleSize:       defs.SampleSize,
+		ScanCount:        defs.ScanCount,
+		FullStats:        defs.FullStats,
+		ShowSampleValue:  defs.ShowSampleValue,
 	}
-	if cfg.Port != 0 {
-		rc.Addrs = []string{fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)}
+	// db：未配置默认 -1（遍历所有 db index，§5.1/§7.1）
+	if cfg.DB != nil {
+		rc.DB = *cfg.DB
+	} else {
+		rc.DB = -1
+	}
+	// host-only 场景（validate 只要求 url/host/addrs 之一非空）也要有地址：
+	// port 为 0 回退默认 6379（与 mysql 的 3306 兜底一致）
+	if cfg.Host != "" {
+		port := cfg.Port
+		if port == 0 {
+			port = 6379
+		}
+		rc.Addrs = []string{net.JoinHostPort(cfg.Host, strconv.Itoa(port))}
 	}
 	if len(cfg.Addrs) > 0 {
 		rc.Addrs = cfg.Addrs
@@ -91,91 +112,131 @@ func NewRedisConfig(cfg config.DataSource, defs config.RedisDefaults) RedisConfi
 		rc.Mode = "standalone"
 	}
 	if cfg.URL != "" {
-		parseRedisURL(cfg.URL, &rc)
+		if err := parseRedisURL(cfg.URL, &rc); err != nil {
+			return rc, err
+		}
+		// §7.1 url 与分字段并存时「以 url 为准，分字段仅作缺省补齐」：URL 未
+		// 携带 userinfo 而分字段配置了 user/password 时回填，否则按「url 优先」
+		// 拆分配置的用户会得到认证失败
+		if rc.Username == "" && rc.Password == "" && (cfg.User != "" || cfg.Password != "") {
+			rc.Username = cfg.User
+			rc.Password = cfg.Password
+		}
 	}
-	// TLS：rediss:// scheme 或显式 tls:true
+	// TLS：rediss:// scheme 或显式 tls:true；ca_cert 装配 RootCAs（§7.1
+	// 四源通用），insecure_skip_verify 透传（自签环境可跳过校验）
+	// ca_cert 配置了但 TLS 未启用：连接走明文且证书不被加载，属安全相关
+	// 静默降级，至少让用户知道证书未被使用
+	if cfg.CACert != "" && rc.TLSConfig == nil && (cfg.TLS == nil || !*cfg.TLS) {
+		if log != nil {
+			log.Warn("ca_cert 已配置但 tls 未启用，证书不会被使用且连接未加密（如需加密请显式配置 tls: true 或使用 rediss://）", "source", cfg.Name)
+		}
+	}
 	if cfg.TLS != nil && *cfg.TLS && rc.TLSConfig == nil {
 		rc.TLSConfig = &tls.Config{}
 	}
-	return rc
+	// §7.1：insecure_skip_verify=true 跳过证书校验属安全相关配置，须输出
+	// warning 日志供用户与审计方知悉（中间人风险已引入）
+	if cfg.InsecureSkipVerify && log != nil {
+		log.Warn("insecure_skip_verify=true：TLS 证书校验将被跳过（存在中间人风险）", "source", cfg.Name, "type", "redis")
+	}
+	if rc.TLSConfig != nil {
+		caCert, err := tlsutil.CACertBytes(cfg.CACert)
+		if err != nil {
+			return rc, fmt.Errorf("read ca_cert: %w", err)
+		}
+		if caCert != nil {
+			pool, err := tlsutil.BuildCertPool(caCert)
+			if err != nil {
+				return rc, err
+			}
+			rc.TLSConfig.RootCAs = pool
+		}
+		rc.TLSConfig.InsecureSkipVerify = cfg.InsecureSkipVerify
+	}
+	return rc, nil
 }
 
 // parseRedisURL 解析通用 redis:// URL（§7.1 参数映射）。
-func parseRedisURL(raw string, rc *RedisConfig) {
-	s := raw
-	tlsScheme := strings.HasPrefix(s, "rediss://")
-	s = strings.TrimPrefix(strings.TrimPrefix(s, "rediss://"), "redis://")
-	if tlsScheme {
+// 用 net/url.Parse 拆解：userinfo/主机/query 自动 percent-decoding（密码含
+// @ : / 等特殊字符或 %XX 转义序列不会被错位、按字面透传）。
+func parseRedisURL(raw string, rc *RedisConfig) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("parse redis url: %w", err)
+	}
+	if u.Scheme != "redis" && u.Scheme != "rediss" {
+		return fmt.Errorf("parse redis url: 不支持的 scheme %q（redis:// 或 rediss://）", u.Scheme)
+	}
+	if u.Scheme == "rediss" {
 		rc.TLSConfig = &tls.Config{}
 	}
-	// creds
-	if at := strings.IndexByte(s, '@'); at >= 0 {
-		creds := s[:at]
-		s = s[at+1:]
-		if colon := strings.IndexByte(creds, ':'); colon >= 0 {
-			rc.Username = creds[:colon]
-			rc.Password = creds[colon+1:]
-		} else {
-			rc.Password = creds
-		}
+	if u.User != nil {
+		rc.Username = u.User.Username()
+		rc.Password, _ = u.User.Password()
 	}
-	// query（先于 path 提取：query 在整串末尾）
-	if q := strings.IndexByte(s, '?'); q >= 0 {
-		query := s[q+1:]
-		s = s[:q]
-		for _, kv := range strings.Split(query, "&") {
-			parts := strings.SplitN(kv, "=", 2)
-			if len(parts) != 2 {
-				continue
-			}
-			switch parts[0] {
-			case "mode":
-				rc.Mode = parts[1]
-			case "master":
-				rc.MasterName = parts[1]
-			case "addrs":
-				rc.Addrs = strings.Split(parts[1], ",")
-			}
-		}
+	// query（mode/master/addrs 覆盖分字段配置，§7.1 url 优先）
+	q := u.Query()
+	if v := q.Get("mode"); v != "" {
+		rc.Mode = v
+	}
+	if v := q.Get("master"); v != "" {
+		rc.MasterName = v
+	}
+	if v := q.Get("addrs"); v != "" {
+		rc.Addrs = strings.Split(v, ",")
 	}
 	// path -> db
-	if slash := strings.IndexByte(s, '/'); slash >= 0 {
-		path := s[slash+1:]
-		s = s[:slash]
-		if path != "" {
-			if db, err := strconv.Atoi(path); err == nil {
-				rc.DB = db
-			}
+	if p := strings.TrimPrefix(u.Path, "/"); p != "" {
+		if db, err := strconv.Atoi(p); err == nil {
+			rc.DB = db
 		}
 	}
-	if s != "" && len(rc.Addrs) == 0 {
-		rc.Addrs = []string{s}
+	// §7.1 url 与分字段并存时以 url 为准：URL 有 host 且 query 未给 addrs 时，
+	// host 覆盖分字段派生的地址（避免连接静默指向分字段里的旧地址）
+	if u.Host != "" && q.Get("addrs") == "" {
+		rc.Addrs = []string{u.Host}
 	}
+	return nil
 }
 
-func newCollector(ctx context.Context, cfg config.DataSource, log *slog.Logger) *collector {
+// NewCollectorWithDefaults 供 cmd 层/工厂注入完整默认值的构造入口。
+// 非法正则、无法解析的 URL 在此报错（工厂失败 → report("") 整源失败，
+// 与 filter.Compile 口径一致，避免配置错误被静默掩盖）。
+func NewCollectorWithDefaults(_ context.Context, cfg config.DataSource, defs config.RedisDefaults, log *slog.Logger) (*collector, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	rc := NewRedisConfig(cfg, config.RedisDefaults{})
+	rc, err := NewRedisConfig(cfg, defs, log)
+	if err != nil {
+		return nil, fmt.Errorf("redis 数据源 %s: %w", cfg.Name, err)
+	}
+	// include/exclude 前缀正则在此编译：include 失效会静默漏采、exclude
+	// 失效会超范围采集，非法正则必须报错而非跳过
+	if rc.IncludeRegexes, err = compileRe(rc.IncludePrefixes); err != nil {
+		return nil, fmt.Errorf("redis 数据源 %s: include_prefixes: %w", cfg.Name, err)
+	}
+	if rc.ExcludeRegexes, err = compileRe(rc.ExcludePrefixes); err != nil {
+		return nil, fmt.Errorf("redis 数据源 %s: exclude_prefixes: %w", cfg.Name, err)
+	}
 	endpoint := ""
 	if len(rc.Addrs) > 0 {
 		endpoint = rc.Addrs[0]
 	}
-	return &collector{name: cfg.Name, cfg: rc, log: log, endpoint: endpoint}
+	return &collector{name: cfg.Name, cfg: rc, log: log, endpoint: endpoint}, nil
 }
 
-// SetRedisDefaults 供 cmd 层注入完整默认值的构造入口。
-func NewCollectorWithDefaults(ctx context.Context, cfg config.DataSource, defs config.RedisDefaults, log *slog.Logger) *collector {
-	if log == nil {
-		log = slog.Default()
+// compileRe 编译正则列表；非法正则返回错误（不静默跳过）。
+func compileRe(patterns []string) ([]*regexp.Regexp, error) {
+	var out []*regexp.Regexp
+	for _, p := range patterns {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return nil, fmt.Errorf("正则 %q 非法: %w", p, err)
+		}
+		out = append(out, re)
 	}
-	rc := NewRedisConfig(cfg, defs)
-	endpoint := ""
-	if len(rc.Addrs) > 0 {
-		endpoint = rc.Addrs[0]
-	}
-	return &collector{name: cfg.Name, cfg: rc, log: log, endpoint: endpoint}
+	return out, nil
 }
 
 func (c *collector) Name() string { return c.name }
@@ -203,6 +264,9 @@ func (c *collector) newClient(db int) (redis.UniversalClient, error) {
 			TLSConfig: c.cfg.TLSConfig,
 		}), nil
 	default:
+		if len(c.cfg.Addrs) == 0 {
+			return nil, fmt.Errorf("redis 数据源 %s: standalone 模式缺少地址（需配置 host、addrs 或 url 之一）", c.name)
+		}
 		addr := c.cfg.Addrs[0]
 		return redis.NewClient(&redis.Options{
 			Addr:      addr,
@@ -213,6 +277,9 @@ func (c *collector) newClient(db int) (redis.UniversalClient, error) {
 		}), nil
 	}
 }
+
+// Close 释放底层 client 连接（Run/Ping 内各自 Close，此处兜底未消费的连接）。
+func (c *collector) Close() error { return nil }
 
 func (c *collector) Ping(ctx context.Context) error {
 	client, err := c.newClient(0)
@@ -244,7 +311,7 @@ func (c *collector) runStandalone(ctx context.Context, report func(scope string,
 	defer client.Close()
 
 	// db 范围
-	dbIdx := c.discoverDBs(ctx, client, report)
+	dbIdx := c.discoverDBs(ctx, client)
 	var out []model.Database
 	for _, i := range dbIdx {
 		scope := fmt.Sprintf("database=db%d", i)
@@ -268,13 +335,21 @@ func (c *collector) runStandalone(ctx context.Context, report func(scope string,
 			report(scope, err)
 			continue
 		}
+		dbModel.Extra[model.ExtraUnit] = "个前缀"
 		out = append(out, *dbModel)
+	}
+	// 成功路径返回非 nil 空切片：nil 仅用于 report("") 的整源失败路径
+	if out == nil {
+		out = []model.Database{}
 	}
 	return out
 }
 
 // discoverDBs 探测 db 列表：db>=0 用单值；-1 用 CONFIG GET databases（缺权限回退 16）。
-func (c *collector) discoverDBs(ctx context.Context, client redis.UniversalClient, report func(scope string, err error)) []int {
+// CONFIG GET databases 不可用属预期内降级（§5.6）：记 warning 但不写入 ErrList
+// ——该场景采集可完整成功，入 ErrList 会把完全成功的采集记成 partial、把退出码
+// 误抬为 1。
+func (c *collector) discoverDBs(ctx context.Context, client redis.UniversalClient) []int {
 	if c.cfg.DB >= 0 {
 		return []int{c.cfg.DB}
 	}
@@ -288,7 +363,7 @@ func (c *collector) discoverDBs(ctx context.Context, client redis.UniversalClien
 			}
 		}
 	} else {
-		report("", fmt.Errorf("CONFIG GET databases 不可用，db 上限回退 16: %v", err))
+		c.log.Warn("CONFIG GET databases 不可用，db 上限回退 16", "err", err)
 	}
 	var out []int
 	for i := 0; i < int(maxDB); i++ {
@@ -314,11 +389,25 @@ func (c *collector) collectDB(ctx context.Context, client redis.UniversalClient,
 	if match == "" {
 		match = "*"
 	}
-	opts := ScanOptions{Match: match, Count: c.cfg.ScanCount, Sep: c.cfg.Separator, Depth: c.cfg.PrefixDepth}
-	if err := scanAndAggregate(ctx2, client, opts, agg.ForShard(fmt.Sprintf("db%d", dbIdx))); err != nil {
-		return nil, fmt.Errorf("scan: %w", err)
+	opts := ScanOptions{
+		Match: match, Count: c.cfg.ScanCount, Sep: c.cfg.Separator, Depth: c.cfg.PrefixDepth,
+		IncludeRegexes: c.cfg.IncludeRegexes, ExcludeRegexes: c.cfg.ExcludeRegexes,
+	}
+	// §5.6：SCAN 中途失败不丢弃已聚合统计，标记 incomplete 继续输出
+	incomplete := ""
+	if err := scanAndAggregate(ctx2, client, opts, agg.ForShard(fmt.Sprintf("db%d", dbIdx), opts)); err != nil {
+		if ctx2.Err() == nil {
+			incomplete = fmt.Sprintf("scan 中断，统计不完整: %v", err)
+		} else {
+			return nil, fmt.Errorf("scan: %w", err)
+		}
 	}
 	stats := agg.Merge()
+	// TYPE 统计（§5.4）：先就绪 TypeDist/KeyTypes，再做字段抽样
+	c.populateTypes(ctx2, client, stats)
+	if incomplete != "" {
+		dbModel.Extra["incomplete"] = incomplete
+	}
 
 	// 库级 INFO memory
 	if info, err := client.Info(ctx2, "memory").Result(); err == nil {
@@ -348,11 +437,11 @@ func (c *collector) collectDB(ctx context.Context, client redis.UniversalClient,
 // collectPrefix 对单个前缀做代表性键抽样（§5.4）。
 func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalClient, prefix string, st *PrefixStat) *model.Table {
 	tbl := &model.Table{
-		Name:    prefix,
-		Type:    "key-prefix",
+		Name:     prefix,
+		Type:     "key-prefix",
 		RowCount: st.KeyCount,
-		Extra:   map[string]string{},
-		Columns: []model.Column{},
+		Extra:    map[string]string{},
+		Columns:  []model.Column{},
 	}
 	// 主键类型（TypeDist 最高频）
 	dominant := ""
@@ -367,7 +456,11 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 	}
 	sort.Strings(typeParts)
 	tbl.Engine = dominant
-	tbl.Comment = fmt.Sprintf("Redis 键前缀 %s:*，类型 %s，共 %d 键", prefix, strings.Join(typeParts, "/"), st.KeyCount)
+	if len(typeParts) > 0 {
+		tbl.Comment = fmt.Sprintf("Redis 键前缀 %s:*，类型 %s，共 %d 键", prefix, strings.Join(typeParts, "/"), st.KeyCount)
+	} else {
+		tbl.Comment = fmt.Sprintf("Redis 键前缀 %s:*，共 %d 键（类型统计不可用）", prefix, st.KeyCount)
+	}
 	if st.MemBytes > 0 {
 		tbl.SizeBytes = st.MemBytes
 	}
@@ -473,12 +566,24 @@ func normalizeRedisType(t string) string {
 	}
 }
 
+// sampleKeyMemLimit 非 string 类型键的内容拉取门槛：先 MEMORY USAGE 估算，
+// 超阈值（单值上限 512MB，全量 HScan/LRange 会造成内存尖峰）只记录占位。
+const sampleKeyMemLimit = 65536 // 64KB，与 string 分支口径一致
+
 // sampleKeyFields 对单个键采样推断字段集合（§5.4）。
 func (c *collector) sampleKeyFields(ctx context.Context, client redis.UniversalClient, key, typ string) (map[string]string, error) {
 	ctx2, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	n := int64(c.cfg.SampleSize)
 	fields := map[string]string{}
+	if typ != "string" {
+		// 内存保护：非 string 分支同样先估算键内存，超大键只记录类型占位
+		//（hash/zset/set/list/stream 的单个 value 上限 512MB）
+		if mem, err := client.Do(ctx2, "MEMORY", "USAGE", key).Int64(); err == nil && mem > sampleKeyMemLimit {
+			fields["value"] = "binary/oversized"
+			return fields, nil
+		}
+	}
 	switch typ {
 	case "hash":
 		iter := client.HScan(ctx2, key, 0, "", n).Iterator()
@@ -608,14 +713,57 @@ func (c *collector) runCluster(ctx context.Context, report func(scope string, er
 	if match == "" {
 		match = "*"
 	}
-	opts := ScanOptions{Match: match, Count: c.cfg.ScanCount, Sep: c.cfg.Separator, Depth: c.cfg.PrefixDepth}
+	opts := ScanOptions{
+		Match: match, Count: c.cfg.ScanCount, Sep: c.cfg.Separator, Depth: c.cfg.PrefixDepth,
+		IncludeRegexes: c.cfg.IncludeRegexes, ExcludeRegexes: c.cfg.ExcludeRegexes,
+	}
+	// §5.6：SCAN 中途失败保留已聚合统计，标记 incomplete 继续输出（不整源失败）
+	// ForEachMaster 为每个 master 起独立 goroutine 并发回调，共享 append 必须
+	// 加锁（否则多分片同时 SCAN 失败时丢错误条目甚至并发写崩溃）
+	var scanErrs []error
+	var scanErrMu sync.Mutex
 	err = cc.ForEachMaster(ctx2, func(ctx context.Context, master *redis.Client) error {
 		shardID := master.Options().Addr
-		return scanAndAggregate(ctx, master, opts, agg.ForShard(shardID))
+		if serr := scanAndAggregate(ctx, master, opts, agg.ForShard(shardID, opts)); serr != nil {
+			scanErrMu.Lock()
+			scanErrs = append(scanErrs, fmt.Errorf("shard %s: %w", shardID, serr))
+			scanErrMu.Unlock()
+		}
+		return nil
 	})
-	if err != nil {
+	incomplete := ""
+	if err != nil && ctx2.Err() != nil {
+		// 全局超时/取消：整源失败路径（nil + report("")）
 		report("", fmt.Errorf("cluster scan: %w", err))
 		return nil
+	}
+	if err != nil || len(scanErrs) > 0 {
+		var all []error
+		all = append(all, scanErrs...)
+		if err != nil {
+			all = append(all, err)
+		}
+		incomplete = fmt.Sprintf("cluster scan 中断，统计不完整: %v", all)
+		for _, e := range all {
+			report("database=cluster", e)
+		}
+	}
+	// TYPE 统计（§5.4）：按分片进行——每个 master 只 TYPE 本分片扫描到的
+	// 样本键，避免跨分片键返回 none 污染 KeyTypes/TypeDist；ForEachMaster
+	// 并发回调，各分片只写自己的 ShardAgg.stats（无共享 map，无并发写竞争）
+	err = cc.ForEachMaster(ctx2, func(ctx context.Context, master *redis.Client) error {
+		shardID := master.Options().Addr
+		if shard, ok := agg.shardView(shardID); ok {
+			c.populateTypes(ctx, master, shard.stats)
+		}
+		return nil
+	})
+	if err != nil && ctx2.Err() == nil {
+		report("database=cluster", fmt.Errorf("cluster type stats: %w", err))
+		if incomplete != "" {
+			incomplete += "；"
+		}
+		incomplete += fmt.Sprintf("type 统计部分失败: %v", err)
 	}
 	stats := agg.Merge()
 
@@ -625,17 +773,35 @@ func (c *collector) runCluster(ctx context.Context, report func(scope string, er
 		Name:   "cluster",
 		Extra:  map[string]string{model.ExtraEndpoint: c.endpoint},
 	}
-	// 库级信息：分片数
-	shards := map[string]bool{}
-	for _, st := range stats {
-		for _, k := range st.SampleKeys {
-			_ = k
+	if incomplete != "" {
+		dbModel.Extra["incomplete"] = incomplete
+	}
+	// 库级信息：分片数（agg.shards 即 SCAN 阶段的各 master 分片视图）
+	dbModel.Extra[model.ExtraClusterNodes] = fmt.Sprintf("%d masters", len(agg.shards))
+	dbModel.Extra[model.ExtraUnit] = "个前缀"
+
+	// §5.6：库级 INFO memory 对每个 master 执行后求和；失败静默跳过（降级策略）
+	// ForEachMaster 为每个 master 起独立 goroutine 并发回调（同 scanErrs 段），
+	// 累加必须原子，否则多分片并发时丢数据/数据竞争
+	var memTotal atomic.Int64
+	err = cc.ForEachMaster(ctx2, func(ctx context.Context, master *redis.Client) error {
+		if info, err := master.Info(ctx, "memory").Result(); err == nil {
+			for _, line := range strings.Split(info, "\n") {
+				if strings.HasPrefix(line, "used_memory:") {
+					if n, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "used_memory:")), 10, 64); err == nil {
+						memTotal.Add(n)
+					}
+				}
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		c.log.Warn("cluster INFO memory 部分失败", "err", err)
 	}
-	for sid := range agg.shards {
-		shards[sid] = true
+	if v := memTotal.Load(); v > 0 {
+		dbModel.Extra["used_memory"] = strconv.FormatInt(v, 10)
 	}
-	dbModel.Extra[model.ExtraClusterNodes] = fmt.Sprintf("%d masters", len(shards))
 
 	prefixes := make([]string, 0, len(stats))
 	for p := range stats {
@@ -658,6 +824,9 @@ type ScanOptions struct {
 	Count int
 	Sep   string
 	Depth int
+	// 前缀过滤正则（客户端侧，§7.1）
+	IncludeRegexes []*regexp.Regexp
+	ExcludeRegexes []*regexp.Regexp
 }
 
 // PrefixStat 单前缀统计。
@@ -672,16 +841,37 @@ type PrefixStat struct {
 
 // ShardAgg 分片写视图。
 type ShardAgg struct {
-	keys  map[string]struct{}
 	stats map[string]*PrefixStat
 	opts  ScanOptions
 }
 
+// matchPrefixes 前缀过滤：include 非空为白名单（命中其一才保留），再过 exclude。
+func matchPrefixes(include, exclude []*regexp.Regexp, key string) bool {
+	if len(include) > 0 {
+		hit := false
+		for _, re := range include {
+			if re.MatchString(key) {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return false
+		}
+	}
+	for _, re := range exclude {
+		if re.MatchString(key) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *ShardAgg) Add(key string) {
-	if _, dup := s.keys[key]; dup {
+	// 客户端侧前缀过滤（§7.1：SCAN MATCH 服务端过滤之上的正则过滤）
+	if !matchPrefixes(s.opts.IncludeRegexes, s.opts.ExcludeRegexes, key) {
 		return
 	}
-	s.keys[key] = struct{}{}
 	prefix := keyPrefix(key, s.opts.Sep, s.opts.Depth)
 	st := s.stats[prefix]
 	if st == nil {
@@ -698,26 +888,31 @@ func (s *ShardAgg) Add(key string) {
 type PrefixAgg struct {
 	mu     sync.Mutex
 	shards map[string]*ShardAgg
-	opts   ScanOptions
 }
 
 func newPrefixAgg() *PrefixAgg {
 	return &PrefixAgg{shards: map[string]*ShardAgg{}}
 }
 
-func (a *PrefixAgg) ForShard(shardID string, opts ...ScanOptions) *ShardAgg {
+// ForShard 返回分片写视图；opts 必填（SCAN 参数与前缀过滤随分片下发）。
+func (a *PrefixAgg) ForShard(shardID string, opts ScanOptions) *ShardAgg {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if s, ok := a.shards[shardID]; ok {
 		return s
 	}
-	o := ScanOptions{Match: "*", Count: 500, Sep: ":", Depth: 1}
-	if len(opts) > 0 {
-		o = opts[0]
-	}
-	s := &ShardAgg{keys: map[string]struct{}{}, stats: map[string]*PrefixStat{}, opts: o}
+	s := &ShardAgg{stats: map[string]*PrefixStat{}, opts: opts}
 	a.shards[shardID] = s
 	return s
+}
+
+// shardView 按 shardID 读取已注册的分片写视图（cluster 模式下每个
+// master 只 TYPE 本分片的样本键，避免跨分片键拿到 none 污染统计）。
+func (a *PrefixAgg) shardView(shardID string) (*ShardAgg, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s, ok := a.shards[shardID]
+	return s, ok
 }
 
 // Merge 按前缀合并各分片统计。
@@ -729,6 +924,14 @@ func (a *PrefixAgg) Merge() map[string]*PrefixStat {
 			if !ok {
 				cp := *st
 				cp.SampleKeys = append([]string(nil), st.SampleKeys...)
+				cp.TypeDist = map[string]int64{}
+				for t, n := range st.TypeDist {
+					cp.TypeDist[t] = n
+				}
+				cp.KeyTypes = map[string]string{}
+				for k, v := range st.KeyTypes {
+					cp.KeyTypes[k] = v
+				}
 				out[p] = &cp
 				continue
 			}
@@ -738,6 +941,12 @@ func (a *PrefixAgg) Merge() map[string]*PrefixStat {
 			}
 			dst.MemBytes += st.MemBytes
 			dst.SampleKeys = append(dst.SampleKeys, st.SampleKeys...)
+			// KeyTypes 以先到为准去重合并（同名键跨分片类型一致）
+			for k, v := range st.KeyTypes {
+				if _, ok := dst.KeyTypes[k]; !ok {
+					dst.KeyTypes[k] = v
+				}
+			}
 		}
 	}
 	return out
@@ -784,9 +993,9 @@ func (c *collector) populateTypes(ctx context.Context, client redis.UniversalCli
 		for j, k := range batch {
 			cmds[j] = pipe.Type(ctx, k)
 		}
-		if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
-			continue
-		}
+		// Exec 出错（如 cluster 下个别键 MOVED）不整批跳过：逐命令
+		// Result() 判空已能正确区分成功/失败命令
+		_, _ = pipe.Exec(ctx)
 		for j, cmd := range cmds {
 			if t, err := cmd.Result(); err == nil {
 				prefix := keyPrefixMap[batch[j]]

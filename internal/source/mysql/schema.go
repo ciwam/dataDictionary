@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	"datadict/internal/model"
 )
@@ -52,12 +53,12 @@ type rawIndexRow struct {
 }
 
 type rawFkRow struct {
-	Table     string
-	Column    string
+	Table      string
+	Column     string
 	Constraint string
-	Position  int
-	RefTable  sql.NullString
-	RefColumn sql.NullString
+	Position   int
+	RefTable   sql.NullString
+	RefColumn  sql.NullString
 }
 
 func (c *collector) listTables(ctx context.Context, db *sql.DB, schema string) ([]rawTable, error) {
@@ -159,25 +160,25 @@ ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`, schema)
 
 // assembleTables 把四组查询结果按表组装为 model.Table 列表。
 // 视图排在普通表之后（§8.4）。
-func assembleTables(schema string, tables []rawTable, columns []rawColumn,
+func assembleTables(ctx context.Context, schema string, tables []rawTable, columns []rawColumn,
 	indexes []rawIndexRow, fks []rawFkRow, c *collector) []model.Table {
 
 	colsByTable := map[string][]rawColumn{}
 	for _, col := range columns {
 		colsByTable[col.Name] = append(colsByTable[col.Name], col)
 	}
-	idxByTable := groupIndexes(indexes)
+	idxByTable := groupIndexes(indexes, c.isV57)
 	fkByTable := groupForeignKeys(fks)
 
 	var base, views []model.Table
 	for _, t := range tables {
 		tbl := model.Table{
-			Name:     t.Name,
-			Engine:   t.Engine.String,
-			Comment:  t.Comment.String,
-			Extra:    map[string]string{},
-			Columns:  []model.Column{},
-			Indexes:  []model.Index{},
+			Name:        t.Name,
+			Engine:      t.Engine.String,
+			Comment:     t.Comment.String,
+			Extra:       map[string]string{},
+			Columns:     []model.Column{},
+			Indexes:     []model.Index{},
 			ForeignKeys: []model.ForeignKey{},
 		}
 		if t.TableType == "VIEW" {
@@ -279,9 +280,21 @@ func assembleTables(schema string, tables []rawTable, columns []rawColumn,
 			}
 			if mode == "off" {
 				tbl.RowCount = -1
+			} else if tbl.RowCountExact {
+				tbl.Extra[model.ExtraFooterLine] = fmt.Sprintf("> 行数（精确）：%d", tbl.RowCount)
+			} else if mode == "exact" && tbl.RowCount <= c.cfg.ExactThreshold {
+				// exact 模式（§3.5）：小表回表 COUNT(*)，结果为精确值；
+				// 失败/超时保留估算并保持估算标注
+				if n, err := c.exactRowCount(ctx, schema, t.Name); err == nil {
+					tbl.RowCount = n
+					tbl.RowCountExact = true
+					tbl.Extra[model.ExtraFooterLine] = fmt.Sprintf("> 行数（精确）：%d（COUNT(*)）", n)
+				} else {
+					tbl.Extra[model.ExtraFooterLine] = fmt.Sprintf("> 行数估计：约 %d（information_schema，精确统计失败: %v）", tbl.RowCount, err)
+				}
 			} else {
-				if tbl.RowCountExact {
-					tbl.Extra[model.ExtraFooterLine] = fmt.Sprintf("> 行数（精确）：%d", tbl.RowCount)
+				if mode == "exact" {
+					tbl.Extra[model.ExtraFooterLine] = fmt.Sprintf("> 行数估计：约 %d（information_schema，超过 exact_threshold %d，未回表统计）", tbl.RowCount, c.cfg.ExactThreshold)
 				} else {
 					tbl.Extra[model.ExtraFooterLine] = fmt.Sprintf("> 行数估计：约 %d（information_schema，误差可达 ±40%%）", tbl.RowCount)
 				}
@@ -319,13 +332,20 @@ func buildExtraPrefix(extra string) string {
 }
 
 // groupIndexes 按 (TABLE_NAME, INDEX_NAME) 聚合索引行。
-func groupIndexes(rows []rawIndexRow) map[string][]model.Index {
+// isV57：5.7 实例上 COLLATION='D' 仅是 DDL 语法解析标记，索引实际仍按升序
+// 存储（§3.1/§3.2.4），标注须加注说明，避免字典把实际升序索引标成降序；
+// 8.0 的 'D' 是真降序，直接输出 (DESC)。
+func groupIndexes(rows []rawIndexRow, isV57 bool) map[string][]model.Index {
 	byTable := map[string][]model.Index{}
 	pos := map[string]int{} // (table, indexName) -> 在 byTable[table] 中的位置
 	for _, r := range rows {
 		col := r.Column
 		if r.Collation.Valid && r.Collation.String == "D" {
-			col += " (DESC)"
+			if isV57 {
+				col += " (DESC?声明降序，5.7 实际升序)"
+			} else {
+				col += " (DESC)"
+			}
 		}
 		tkey := r.Table + "\x00" + r.IndexName
 		if pi, ok := pos[tkey]; ok {
@@ -403,7 +423,7 @@ func deriveKeyFlags(indexes []model.Index, primarySet map[string]bool) map[strin
 	return flags
 }
 
-// buildFkLines 预拼外键展示行（§8.4）。
+// buildFkLines 预拼外键展示行（§8.4）。标识符按 §8.5 行内转义（含 | 时）。
 func buildFkLines(fks []model.ForeignKey) string {
 	var lines []string
 	for _, fk := range fks {
@@ -412,10 +432,33 @@ func buildFkLines(fks []model.ForeignKey) string {
 			if i < len(fk.RefColumns) {
 				ref = fk.RefColumns[i]
 			}
-			lines = append(lines, fmt.Sprintf("- %s: %s → %s.%s", fk.Name, col, fk.RefTable, ref))
+			lines = append(lines, fmt.Sprintf("- %s: %s → %s.%s",
+				fkEscape(fk.Name), fkEscape(col), fkEscape(fk.RefTable), fkEscape(ref)))
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// fkEscape 外键小节标识符转义：管道符转义、换行折叠为空格（§8.5 同规则）。
+func fkEscape(s string) string {
+	s = strings.ReplaceAll(s, "|", `\|`)
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return s
+}
+
+// exactRowCount 对小表执行 SELECT COUNT(*)（§3.5：带 10s 超时）。
+// 表名经 quote 转义，schema 名在 SQL 中只能以标识符出现（同样转义）。
+func (c *collector) exactRowCount(ctx context.Context, schema, table string) (int64, error) {
+	ctx2, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var n int64
+	err := c.db.QueryRowContext(ctx2,
+		fmt.Sprintf("SELECT COUNT(*) FROM %s.%s", quote(schema), quote(table))).Scan(&n)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // normalizeDataType 归一化粗类型（跨源统计用）。

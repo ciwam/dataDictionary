@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -14,6 +16,11 @@ import (
 	"datadict/internal/filter"
 	"datadict/internal/logging"
 	"datadict/internal/render"
+
+	// 数据源工厂通过 init() 注册进 source registry；未被导入的包不会执行
+	// init()，漏导入会导致运行期 "unknown source type"（redis/es 数据源整源失败）
+	_ "datadict/internal/source/es"
+	_ "datadict/internal/source/redis"
 
 	"github.com/spf13/cobra"
 )
@@ -39,6 +46,50 @@ func newVersionCmd() *cobra.Command {
 	}
 }
 
+// orNone 空切片显示为 [-]（日志可读性）。
+func orNone(v []string) []string {
+	if len(v) == 0 {
+		return []string{"-"}
+	}
+	return v
+}
+
+// staticDatabases dry-run 的库名级过滤静态求值：按内置系统库名单与
+// include/exclude 正则（编译失败打印错误，不静默失效）说明哪些库会被采/跳过。
+func staticDatabases(sc config.DataSource) []string {
+	f, err := filter.Compile(sc.IncludeDatabases, sc.ExcludeDatabases, sc.IncludeTables, sc.ExcludeTables)
+	if err != nil {
+		return []string{"<include/exclude 正则编译失败: " + err.Error() + ">"}
+	}
+	switch sc.Type {
+	case "mysql":
+		return evalFilter(f, sc, []string{"information_schema", "mysql", "performance_schema", "sys"})
+	case "mongo":
+		return evalFilter(f, sc, []string{"admin", "local", "config"})
+	default: // redis/es 无库名级正则（ES 走索引级、Redis 走前缀级）
+		return nil
+	}
+}
+
+func evalFilter(f *filter.Filter, sc config.DataSource, builtin []string) []string {
+	// 配置了 include_databases 白名单时，系统库未命中的真实原因是「未命中
+	// include 正则」而非内置系统库跳过——dry-run 的用途就是核对过滤正则，
+	// 错误的原因标注会误导运维
+	skipReason := "内置系统库"
+	if len(sc.IncludeDatabases) > 0 {
+		skipReason = "未命中 include 正则"
+	}
+	var out []string
+	for _, db := range builtin {
+		if f.MatchDatabase(db) {
+			out = append(out, db+"（采集）")
+		} else {
+			out = append(out, db+"（跳过："+skipReason+"）")
+		}
+	}
+	return out
+}
+
 func newValidateCmd() *cobra.Command {
 	var configPath string
 	cmd := &cobra.Command{
@@ -53,12 +104,18 @@ func newValidateCmd() *cobra.Command {
 			}
 			applyDefaults(cfg)
 			logger.Info("config ok", "sources", len(cfg.Sources))
+			// 先收集全部结果再统一退出（一次性校验所有数据源）
+			failures := 0
 			for _, sc := range cfg.Sources {
-				if err := pingOne(context.Background(), sc); err != nil {
+				if err := pingOne(context.Background(), sc, cfg); err != nil {
 					logger.Error("source unreachable", "source", sc.Name, "err", err)
-					os.Exit(2)
+					failures++
+					continue
 				}
 				logger.Info("source ok", "source", sc.Name)
+			}
+			if failures > 0 {
+				os.Exit(2)
 			}
 		},
 	}
@@ -68,19 +125,22 @@ func newValidateCmd() *cobra.Command {
 
 func newRunCmd() *cobra.Command {
 	var (
-		configPath    string
-		output        string
-		singleFile    bool
-		timeout       time.Duration
-		rowCountMode  string
-		noRowCount    bool
-		mongoMaxDepth int
-		noTrunc       bool
-		emitFull      bool
-		dumpModel     bool
-		verbose       bool
-		dryRun        bool
-		logFormat     string
+		configPath      string
+		output          string
+		singleFile      bool
+		timeout         time.Duration
+		rowCountMode    string
+		noRowCount      bool
+		mongoMaxDepth   int
+		mongoExactCount bool
+		mongoTreeIndent bool
+		sourceFilter    []string
+		noTrunc         bool
+		emitFull        bool
+		dumpModel       bool
+		verbose         bool
+		dryRun          bool
+		logFormat       string
 	)
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -92,20 +152,63 @@ func newRunCmd() *cobra.Command {
 				logger.Error("config error", "err", err)
 				os.Exit(2)
 			}
-			applyDefaults(cfg)
 
-			// flag 三态判定：仅显式传入时覆盖配置（§7.2）
+			// flag 三态判定：仅显式传入时覆盖配置（§7.2）。
+			// row-count 覆盖必须在 applyDefaults 之前：applyDefaults 会把
+			// cfg.Mysql.RowCountMode 复制进每个数据源，之后只改全局值无效
 			flags := cmd.Flags()
-			if flags.Changed("output") {
-				cfg.Output.Dir = output
-			}
 			if flags.Changed("row-count-mode") {
 				cfg.Mysql.RowCountMode = rowCountMode
-			} else if noRowCount {
+			} else if flags.Changed("no-row-count") && noRowCount {
 				cfg.Mysql.RowCountMode = "off"
 			}
 			if flags.Changed("mongo-max-depth") {
 				cfg.Mongo.MaxDepth = mongoMaxDepth
+			}
+			applyDefaults(cfg)
+
+			// §7.2 优先级：--row-count-mode（CLI 显式指定）> 数据源级 > 全局。
+			// applyDefaults 会把全局值填进 RowCountMode 为空的源，而源级显式
+			// 配置会保留——CLI 显式覆盖必须在 applyDefaults 之后强制压到各源
+			if flags.Changed("row-count-mode") || (flags.Changed("no-row-count") && noRowCount) {
+				forced := rowCountMode
+				if !flags.Changed("row-count-mode") {
+					forced = "off"
+				}
+				for i := range cfg.Sources {
+					if cfg.Sources[i].Type == "mysql" {
+						cfg.Sources[i].RowCountMode = forced
+					}
+				}
+			}
+
+			// flag 覆盖后的取值校验（与 config.validate 口径统一）
+			if flags.Changed("row-count-mode") || flags.Changed("no-row-count") {
+				switch cfg.Mysql.RowCountMode {
+				case "estimate", "exact", "off":
+				default:
+					logger.Error("invalid --row-count-mode", "value", cfg.Mysql.RowCountMode, "allowed", "estimate|exact|off")
+					os.Exit(2)
+				}
+			}
+			if flags.Changed("mongo-max-depth") && cfg.Mongo.MaxDepth <= 0 {
+				logger.Error("invalid --mongo-max-depth", "value", cfg.Mongo.MaxDepth, "hint", "must be > 0")
+				os.Exit(2)
+			}
+			if flags.Changed("output") {
+				cfg.Output.Dir = output
+			}
+			if flags.Changed("single-file") {
+				v := singleFile
+				cfg.Output.SingleFile = &v
+			}
+			if flags.Changed("mongo-exact-count") {
+				for i := range cfg.Sources {
+					if cfg.Sources[i].Type == "mongo" {
+						v := mongoExactCount
+						cfg.Sources[i].ExactCount = &v
+					}
+				}
 			}
 			if flags.Changed("no-trunc") {
 				cfg.Output.NoTrunc = noTrunc
@@ -113,11 +216,48 @@ func newRunCmd() *cobra.Command {
 			if flags.Changed("emit-full-comments") {
 				cfg.Output.EmitFullComments = emitFull
 			}
+			// --source：只采集指定 name 的数据源（逗号分隔）
+			if len(sourceFilter) > 0 {
+				want := map[string]bool{}
+				for _, n := range sourceFilter {
+					for _, part := range strings.Split(n, ",") {
+						if p := strings.TrimSpace(part); p != "" {
+							want[p] = true
+						}
+					}
+				}
+				var kept []config.DataSource
+				for _, sc := range cfg.Sources {
+					if want[sc.Name] {
+						kept = append(kept, sc)
+					}
+				}
+				if len(kept) == 0 {
+					logger.Error("no source matched --source", "wanted", sourceFilter)
+					os.Exit(2)
+				}
+				cfg.Sources = kept
+			}
 
 			if dryRun {
-				logger.Info("dry-run", "sources", len(cfg.Sources), "output", cfg.Output.Dir, "single_file", cfg.Output.SingleFile)
+				// single_file 是 *bool（nil=未配置，启用自动切换），不解引用
+				// 的话日志打印的是内存地址而非三态语义
+				singleFileDesc := "auto"
+				if cfg.Output.SingleFile != nil {
+					singleFileDesc = strconv.FormatBool(*cfg.Output.SingleFile)
+				}
+				logger.Info("dry-run", "sources", len(cfg.Sources), "output", cfg.Output.Dir, "single_file", singleFileDesc)
 				for _, s := range cfg.Sources {
 					logger.Info("source", "name", s.Name, "type", s.Type, "endpoint", s.Redact())
+					// §7.2：打印库名级 include/exclude 过滤的静态结果，供
+					// 连库前核对正则（误配静默全量采集的高发点）
+					logger.Info("filter", "source", s.Name,
+						"include_databases", orNone(s.IncludeDatabases),
+						"exclude_databases", orNone(s.ExcludeDatabases),
+						"database", orNone([]string{s.Database}))
+					for _, db := range staticDatabases(s) {
+						logger.Info("database", "source", s.Name, "db", db)
+					}
 				}
 				return
 			}
@@ -130,16 +270,11 @@ func newRunCmd() *cobra.Command {
 				defer cancel()
 			}
 
-			// 编译 filter
-			var incDB, excDB, incTB, excTB []string
-			f, err := filter.Compile(incDB, excDB, incTB, excTB)
-			if err != nil {
-				logger.Error("filter compile failed", "err", err)
-				os.Exit(2)
-			}
+			// filter 编译已下沉到 collect.Runner.runOne：按每个数据源自身的
+			// include/exclude 配置单独编译（见 internal/collect/runner.go）
 
 			runner := &collect.Runner{Cfg: cfg, Logger: logger}
-			result, err := runner.Run(ctx, f)
+			result, err := runner.Run(ctx, nil)
 			if err != nil {
 				logger.Error("collect failed", "err", err)
 				os.Exit(2)
@@ -151,13 +286,15 @@ func newRunCmd() *cobra.Command {
 				Version:          "datadict " + Version,
 				NoTrunc:          cfg.Output.NoTrunc,
 				EmitFullComments: cfg.Output.EmitFullComments,
+				MongoTreeIndent:  mongoTreeIndent,
 				GeneratedAt:      result.Catalog.GeneratedAt,
 			})
 			if err != nil {
 				logger.Error("render init failed", "err", err)
 				os.Exit(2)
 			}
-			files, err := r.Render(&result.Catalog, cfg.Output.Dir, cfg.Output.SingleFile)
+			report := buildReport(result)
+			files, err := r.Render(&result.Catalog, cfg.Output.Dir, cfg.Output.SingleFile, report)
 			if err != nil {
 				logger.Error("render failed", "err", err)
 				os.Exit(2)
@@ -193,6 +330,9 @@ func newRunCmd() *cobra.Command {
 	fl.StringVar(&rowCountMode, "row-count-mode", "", "行数模式: estimate | exact | off（覆盖配置）")
 	fl.BoolVar(&noRowCount, "no-row-count", false, "跳过 MySQL 行数估算（等价 --row-count-mode=off）")
 	fl.IntVar(&mongoMaxDepth, "mongo-max-depth", 0, "Mongo 字段树展开最大深度（覆盖配置）")
+	fl.BoolVar(&mongoExactCount, "mongo-exact-count", false, "Mongo 使用精确文档计数（覆盖配置）")
+	fl.BoolVar(&mongoTreeIndent, "mongo-tree-indent", false, "Mongo 字段树缩进展示")
+	fl.StringSliceVar(&sourceFilter, "source", nil, "只采集指定 name 的数据源（逗号分隔）")
 	fl.BoolVar(&noTrunc, "no-trunc", false, "关闭注释截断（覆盖配置）")
 	fl.BoolVar(&emitFull, "emit-full-comments", false, "文档尾部追加完整注释清单（覆盖配置）")
 	fl.BoolVar(&dumpModel, "dump-model", false, "额外输出归一化模型 model.json")

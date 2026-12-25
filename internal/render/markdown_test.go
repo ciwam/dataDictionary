@@ -55,14 +55,19 @@ func TestFileNameSlug(t *testing.T) {
 	}
 }
 
-func TestSlugUniq(t *testing.T) {
-	u := newSlugUniq()
-	s1 := u.slug("orders（订单主表）")
-	s2 := u.slug("orders（订单主表）")
-	if s1 != "orders订单主表" {
-		t.Errorf("first slug: %q", s1)
+func TestMongoDisplayPath(t *testing.T) {
+	if got := mongoDisplayPath(false, "a.b[].c"); got != "a.b[].c" {
+		t.Errorf("indent off should be unchanged: %q", got)
 	}
-	if s2 != "orders订单主表-1" {
-		t.Errorf("duplicate slug should get -1: %q", s2)
+	got := mongoDisplayPath(true, "a.b")
+	if got != "　└ a.b" {
+		t.Errorf("depth 1 indent: %q", got)
+	}
+	got = mongoDisplayPath(true, "a.b[].c")
+	if got != "　　　└ a.b[].c" {
+		t.Errorf("depth 3 indent: %q", got)
+	}
+	if mongoDisplayPath(true, "top") != "top" {
+		t.Error("top-level path unchanged")
 	}
 }
