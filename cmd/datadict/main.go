@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
+	"text/template"
 	"time"
+	"unicode"
 
 	"datadict/internal/collect"
 	"datadict/internal/config"
@@ -28,9 +31,93 @@ import (
 // Version 编译期注入（-ldflags "-X main.Version=..."）。
 var Version = "dev"
 
+// zhFlagRe 匹配 pflag 帮助行尾的 "(default xxx)" 标注（逐行，?m 模式）。
+var zhFlagRe = regexp.MustCompile(`(?m)\(default (.+?)\)( string| strings| duration| int)?$`)
+
+// zhFlagUsages 把 pflag FlagUsages 输出中的英文标注替换为中文：
+// "(default ./x)" → "（默认 ./x）"；类型名 strings/duration/int 的展示保留，
+// 仅当默认值与类型标注同时出现时去掉冗余英文括号。
+func zhFlagUsages(s string) string {
+	return zhFlagRe.ReplaceAllString(s, "（默认 $1$2）")
+}
+
 func main() {
-	rootCmd := &cobra.Command{Use: "datadict", Short: "数据字典生成工具"}
+	rootCmd := &cobra.Command{
+		Use:   "datadict",
+		Short: "数据字典生成工具",
+		Long:  "datadict 连接 MySQL、MongoDB、Redis、Elasticsearch 数据源，采集元数据并生成 Markdown 格式的数据字典文档。\n\n使用 datadict <命令> --help 查看具体命令的说明。",
+		// 自定义帮助模板：全中文输出（cobra 默认模板的 Usage/Available
+		// Commands/Flags 等标签是英文，与全中文要求不符）
+		Example: `  datadict run -c ./datadict.yaml        采集并生成数据字典
+  datadict validate -c ./datadict.yaml   校验配置与连通性
+  datadict version                       查看版本`,
+	}
+	rootCmd.SetUsageTemplate(`用法{{if .Runnable}}:
+  {{.UseLine}}{{end}}{{if .HasAvailableSubCommands}}
+  {{.CommandPath}} [命令]{{end}}{{if gt (len .Aliases) 0}}
+
+别名:
+  {{.NameAndAliases}}{{end}}{{if .HasExample}}
+
+示例:
+{{.Example}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
+
+可用命令:{{range $cmds}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{else}}{{range $group := .Groups}}
+
+{{.Title}}{{range $cmds}}{{if (and (eq .GroupID $group.ID) (or .IsAvailableCommand (eq .Name "help")))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{if not .AllChildCommandsHaveGroup}}
+
+其他命令:{{range $cmds}}{{if (and (eq .GroupID "") (or .IsAvailableCommand (eq .Name "help")))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
+
+参数:
+{{.LocalFlags.FlagUsages | zhFlag | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
+
+全局参数:
+{{.InheritedFlags.FlagUsages | zhFlag | trimTrailingWhitespaces}}{{end}}{{if .HasHelpSubCommands}}
+
+更多帮助主题:{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
+  {{rpad .CommandPath .CommandPathPadding}} {{.Short}}{{end}}{{end}}{{end}}{{if .HasAvailableSubCommands}}
+
+使用 "{{.CommandPath}} [命令] --help" 查看某个命令的详细说明。{{end}}
+`)
+	rootCmd.SetHelpTemplate(`{{with (or .Long .Short)}}{{. | trimTrailingWhitespaces}}
+
+{{end}}{{if or .Runnable .HasSubCommands}}{{.UsageString}}{{end}}`)
+	// zhFlag：pflag 硬编码英文标注的中文替换（注册进模板 FuncMap）。
+	// UsageFunc 不被子命令继承，需对 root 与每个子命令分别设置。
+	zhUsageFunc := func(c *cobra.Command) error {
+		tmpl := template.New("usage").Funcs(template.FuncMap{
+			"trimTrailingWhitespaces": func(s string) string {
+				return strings.TrimRightFunc(s, unicode.IsSpace)
+			},
+			"rpad": func(s string, padding int) string {
+				return fmt.Sprintf("%-*s", padding, s)
+			},
+			"zhFlag": zhFlagUsages,
+		})
+		t, err := tmpl.Parse(c.UsageTemplate())
+		if err != nil {
+			return err
+		}
+		return t.Execute(c.OutOrStderr(), c)
+	}
+	// 隐藏 completion 命令（纯英文且非目标功能；保留 help 子命令供查询）
+	rootCmd.CompletionOptions.DisableDefaultCmd = true
 	rootCmd.AddCommand(newRunCmd(), newValidateCmd(), newVersionCmd())
+	rootCmd.PersistentFlags().BoolP("help", "h", false, "显示帮助信息")
+	rootCmd.InitDefaultHelpFlag()
+	rootCmd.InitDefaultHelpCmd()
+	// help 子命令的描述中文化（必须在 InitDefaultHelpCmd 之后，否则被默认描述覆盖）
+	for _, c := range rootCmd.Commands() {
+		c.SetUsageFunc(zhUsageFunc)
+		if c.Name() == "help" {
+			c.Short = "查看某个命令的帮助信息"
+			c.Long = "查看某个命令的详细帮助信息，如 datadict help run"
+		}
+	}
+	rootCmd.SetUsageFunc(zhUsageFunc)
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(2)
 	}
