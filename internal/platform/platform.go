@@ -141,7 +141,7 @@ func init() {
 func seafPreset() Preset {
 	p := Preset{
 		Description: "seaf 智能体平台（component 命名空间：mysql/mongo/redis/es）",
-		RequiredEnv: []string{"MYSQL_USER", "MYSQL_PASSWORD", "MONGODB_USERNAME", "MONGODB_PASSWORD", "REDIS_PASSWORD", "ELASTICSEARCH_USERNAME", "ELASTICSEARCH_PASSWORD"},
+		RequiredEnv: []string{"MYSQL_USER", "MYSQL_PASSWORD", "MONGODB_USERNAME", "MONGODB_PASSWORD", "REDIS_PASSWORD"},
 		// 凭据兜底通道：环境变量缺失时经 kubectl 从该 Secret 读取（§下 fetchMissing）
 	}
 	p.Secret.Namespace = "component"
@@ -152,8 +152,8 @@ func seafPreset() Preset {
 		"MONGODB_USERNAME":       "MONGODB_USERNAME",
 		"MONGODB_PASSWORD":       "MONGODB_PASSWORD",
 		"REDIS_PASSWORD":         "REDIS_PASSWORD",
-		"ELASTICSEARCH_USERNAME": "ELASTICSEARCH_USERNAME",
-		"ELASTICSEARCH_PASSWORD": "ELASTICSEARCH_PASSWORD",
+		// ES 未开认证（ELASTICSEARCH_ENABLE_SECURITY=false），无需凭据；
+		// 开启后补 ELASTICSEARCH_USERNAME/ELASTICSEARCH_PASSWORD 两键
 	}
 	p.Sources = []config.DataSource{
 			{
@@ -189,8 +189,10 @@ func seafPreset() Preset {
 				Name: "seaf-es",
 				Type: "es",
 				Addresses: []string{"http://10.97.149.0:9200"}, // zsk-elasticsearch.component.svc
-				User: "${ELASTICSEARCH_USERNAME}",
-				Password: "${ELASTICSEARCH_PASSWORD}",
+				// 该集群 ELASTICSEARCH_ENABLE_SECURITY=false（abop-secrets），
+				// 未开认证；带 Basic Auth 头反而被 401 拒绝，故不填 User/Password。
+				// 未来开启 security 后补上：User: "${ELASTICSEARCH_USERNAME}",
+				// Password: "${ELASTICSEARCH_PASSWORD}"
 				ExcludeIndices: []string{`^\..*`},
 			},
 		}
