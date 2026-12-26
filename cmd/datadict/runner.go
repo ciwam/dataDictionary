@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -23,31 +22,17 @@ import (
 )
 
 // buildPlatformConfig 从内置平台预设构造 Config：地址/库名写死在预设里，
-// 密码占位符 ${VAR} 走 LoadBytes 的同一套展开与校验。环境变量缺失在进入
-// 展开前一次性列出（Pod 忘了 envFrom 挂 Secret 是最高频事故）。
+// 密码占位符 ${VAR} 走 LoadBytes 的同一套展开与校验。凭据解析顺序：
+// 环境变量（Pod envFrom 注入）→ kubectl 从集群 Secret 兜底读取（宿主机场景），
+// 两处都取不到才报错。
 func buildPlatformConfig(name string, logger *slog.Logger) *config.Config {
 	preset, err := platform.Get(name)
 	if err != nil {
 		logger.Error("platform error", "err", err)
 		return nil
 	}
-	var missing []string
-	checked := map[string]bool{}
-	for _, sc := range preset.Sources {
-		for _, ev := range []string{sc.User, sc.Password} {
-			varName := envPlaceholderName(ev)
-			if varName == "" || checked[varName] {
-				continue
-			}
-			checked[varName] = true
-			if os.Getenv(varName) == "" {
-				missing = append(missing, varName)
-			}
-		}
-	}
-	if len(missing) > 0 {
-		logger.Error("platform 环境变量缺失（k8s 部署时需将 Secret 以 envFrom 注入 Pod）",
-			"platform", name, "missing", missing, "hint", "kubectl set env --from=secret/abop-secrets 或 envFrom.secretRef")
+	if err := preset.ResolveEnv(); err != nil {
+		logger.Error("platform 凭据解析失败", "platform", name, "err", err)
 		return nil
 	}
 	cfg := &config.Config{Sources: preset.Sources}
@@ -62,19 +47,6 @@ func buildPlatformConfig(name string, logger *slog.Logger) *config.Config {
 		return nil
 	}
 	return loaded
-}
-
-// envPlaceholderName 判断字符串是否为单个 ${VAR} 占位符，返回变量名。
-// 非占位符（如写死的明文）返回空串。
-func envPlaceholderName(s string) string {
-	if len(s) > 3 && s[0] == '$' && s[1] == '{' && s[len(s)-1] == '}' {
-		inner := s[2 : len(s)-1]
-		if i := strings.IndexByte(inner, ':'); i >= 0 {
-			inner = inner[:i] // ${VAR:-default} 取 VAR 部分
-		}
-		return inner
-	}
-	return ""
 }
 
 // applyDefaults 把全局默认值注入各数据源配置。
