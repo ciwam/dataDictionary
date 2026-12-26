@@ -58,6 +58,11 @@ func init() {
 // seafPreset seaf 智能体平台：component 命名空间的四类组件数据源。
 // k8s Secret abop-secrets envFrom 注入 Pod 环境变量后，${VAR} 展开取值。
 // （im 平台后续接入时在此注册新的 preset 函数。）
+//
+// 地址用 ClusterIP 而非 Service DNS：工具也支持在宿主机（master 节点）
+// 执行，宿主机不在集群 DNS（coredns）里解析不了 *.svc 域名，但 calico
+// 路由可达 ClusterIP；单机集群 IP 固定稳定。集群扩多节点后如需 Service
+// DNS，把 Host/Addresses 改回 *.component.svc 即可（Pod 内两种都通）。
 func seafPreset() Preset {
 	return Preset{
 		Description: "seaf 智能体平台（component 命名空间：mysql/mongo/redis/es）",
@@ -66,7 +71,7 @@ func seafPreset() Preset {
 			{
 				Name: "seaf-mysql",
 				Type: "mysql",
-				Host: "agent-mysql.component.svc",
+				Host: "10.96.102.94", // agent-mysql.component.svc
 				Port: 3306,
 				User: "${MYSQL_USER}",
 				// 密码经 ${VAR} 展开：环境变量缺失在配置校验阶段报错
@@ -76,7 +81,7 @@ func seafPreset() Preset {
 			{
 				Name: "seaf-mongo",
 				Type: "mongo",
-				Host: "agent-mongo.component.svc",
+				Host: "10.103.156.82", // agent-mongo.component.svc
 				Port: 27017,
 				User: "${MONGODB_USERNAME}",
 				Password: "${MONGODB_PASSWORD}",
@@ -87,7 +92,7 @@ func seafPreset() Preset {
 				Name: "seaf-redis",
 				Type: "redis",
 				Mode: "standalone",
-				Host: "agent-redis.component.svc",
+				Host: "10.109.145.103", // agent-redis.component.svc
 				Port: 6379,
 				Password: "${REDIS_PASSWORD}",
 				// DB nil = 未配置 → 默认 -1 遍历所有 db（§5.1）
@@ -95,7 +100,7 @@ func seafPreset() Preset {
 			{
 				Name: "seaf-es",
 				Type: "es",
-				Addresses: []string{"http://zsk-elasticsearch.component.svc:9200"},
+				Addresses: []string{"http://10.97.149.0:9200"}, // zsk-elasticsearch.component.svc
 				User: "${ELASTICSEARCH_USERNAME}",
 				Password: "${ELASTICSEARCH_PASSWORD}",
 				ExcludeIndices: []string{`^\..*`},
