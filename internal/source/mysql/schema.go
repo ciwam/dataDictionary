@@ -26,6 +26,7 @@ type rawTable struct {
 }
 
 type rawColumn struct {
+	Table      string
 	Name       string
 	Position   int
 	ColumnType string
@@ -87,7 +88,7 @@ ORDER BY TABLE_NAME`, schema)
 func (c *collector) listColumns(ctx context.Context, db *sql.DB, schema string) ([]rawColumn, error) {
 	// 5.7 < 5.7.6 无 GENERATION_EXPRESSION；统一不查该列（EXTRA 已标 VIRTUAL/STORED GENERATED）
 	rows, err := db.QueryContext(ctx, `
-SELECT COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE,
+SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE,
        COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT, CHARACTER_SET_NAME,
        COLLATION_NAME, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE
 FROM information_schema.COLUMNS
@@ -100,7 +101,7 @@ ORDER BY TABLE_NAME, ORDINAL_POSITION`, schema)
 	var out []rawColumn
 	for rows.Next() {
 		var col rawColumn
-		if err := rows.Scan(&col.Name, &col.Position, &col.ColumnType, &col.DataType, &col.Nullable,
+		if err := rows.Scan(&col.Table, &col.Name, &col.Position, &col.ColumnType, &col.DataType, &col.Nullable,
 			&col.Default, &col.Key, &col.Extra, &col.Comment, &col.Charset,
 			&col.Collation, &col.MaxLength, &col.NumPrec, &col.NumScale); err != nil {
 			return nil, err
@@ -165,7 +166,7 @@ func assembleTables(ctx context.Context, schema string, tables []rawTable, colum
 
 	colsByTable := map[string][]rawColumn{}
 	for _, col := range columns {
-		colsByTable[col.Name] = append(colsByTable[col.Name], col)
+		colsByTable[col.Table] = append(colsByTable[col.Table], col)
 	}
 	idxByTable := groupIndexes(indexes, c.isV57)
 	fkByTable := groupForeignKeys(fks)

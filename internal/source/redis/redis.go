@@ -420,15 +420,48 @@ func (c *collector) collectDB(ctx context.Context, client redis.UniversalClient,
 		}
 	}
 
-	// 前缀 → 逻辑表
+	// 前缀 → 逻辑表；单键前缀（如 session:<uuid> 这类每键唯一的键）不构成
+	// 可文档化的"逻辑表"，全量合并进一张「其他（低频键）」表兜底，避免
+	// 万级伪前缀把字典撑爆。合并表仍按类型抽样推断字段。
 	prefixes := make([]string, 0, len(stats))
+	var lowFreq []string
 	for p := range stats {
-		prefixes = append(prefixes, p)
+		if stats[p].KeyCount < 2 {
+			lowFreq = append(lowFreq, p)
+		} else {
+			prefixes = append(prefixes, p)
+		}
 	}
 	sort.Strings(prefixes)
+	sort.Strings(lowFreq)
 	for _, p := range prefixes {
 		st := stats[p]
 		tbl := c.collectPrefix(ctx2, client, p, st)
+		dbModel.Tables = append(dbModel.Tables, *tbl)
+	}
+	if len(lowFreq) > 0 {
+		merged := &PrefixStat{Prefix: "其他（低频键，每键唯一或仅出现一次）",
+			TypeDist: map[string]int64{}, KeyTypes: map[string]string{}}
+		var mergedKeys []string
+		for _, p := range lowFreq {
+			st := stats[p]
+			merged.KeyCount += st.KeyCount
+			merged.MemBytes += st.MemBytes
+			for t, n := range st.TypeDist {
+				merged.TypeDist[t] += n
+			}
+			// 低频键全部纳入候选样本（截断防止超大）
+			for _, k := range st.SampleKeys {
+				mergedKeys = append(mergedKeys, k)
+			}
+		}
+		const maxMergedSamples = 200
+		if len(mergedKeys) > maxMergedSamples {
+			mergedKeys = mergedKeys[:maxMergedSamples]
+		}
+		merged.SampleKeys = mergedKeys
+		tbl := c.collectPrefix(ctx2, client, merged.Prefix, merged)
+		tbl.Extra["low_freq_prefixes"] = strconv.Itoa(len(lowFreq))
 		dbModel.Tables = append(dbModel.Tables, *tbl)
 	}
 	return dbModel, nil
@@ -803,14 +836,43 @@ func (c *collector) runCluster(ctx context.Context, report func(scope string, er
 		dbModel.Extra["used_memory"] = strconv.FormatInt(v, 10)
 	}
 
+	// 前缀 → 逻辑表；单键前缀合并进「其他（低频键）」表（与 standalone 路径同口径）
 	prefixes := make([]string, 0, len(stats))
+	var lowFreq []string
 	for p := range stats {
-		prefixes = append(prefixes, p)
+		if stats[p].KeyCount < 2 {
+			lowFreq = append(lowFreq, p)
+		} else {
+			prefixes = append(prefixes, p)
+		}
 	}
 	sort.Strings(prefixes)
+	sort.Strings(lowFreq)
 	for _, p := range prefixes {
 		st := stats[p]
 		tbl := c.collectPrefix(ctx2, client, p, st)
+		dbModel.Tables = append(dbModel.Tables, *tbl)
+	}
+	if len(lowFreq) > 0 {
+		merged := &PrefixStat{Prefix: "其他（低频键，每键唯一或仅出现一次）",
+			TypeDist: map[string]int64{}, KeyTypes: map[string]string{}}
+		var mergedKeys []string
+		for _, p := range lowFreq {
+			st := stats[p]
+			merged.KeyCount += st.KeyCount
+			merged.MemBytes += st.MemBytes
+			for t, n := range st.TypeDist {
+				merged.TypeDist[t] += n
+			}
+			mergedKeys = append(mergedKeys, st.SampleKeys...)
+		}
+		const maxMergedSamples = 200
+		if len(mergedKeys) > maxMergedSamples {
+			mergedKeys = mergedKeys[:maxMergedSamples]
+		}
+		merged.SampleKeys = mergedKeys
+		tbl := c.collectPrefix(ctx2, client, merged.Prefix, merged)
+		tbl.Extra["low_freq_prefixes"] = strconv.Itoa(len(lowFreq))
 		dbModel.Tables = append(dbModel.Tables, *tbl)
 	}
 	return []model.Database{*dbModel}
