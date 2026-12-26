@@ -489,7 +489,14 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 	}
 	sort.Strings(typeParts)
 	tbl.Engine = dominant
-	if len(typeParts) > 0 {
+	if strings.HasPrefix(prefix, "其他") {
+		// 低频合并表：名称已表达语义，注释避免重复前缀名
+		if len(typeParts) > 0 {
+			tbl.Comment = fmt.Sprintf("低频键聚合：类型 %s，共 %d 键", strings.Join(typeParts, "/"), st.KeyCount)
+		} else {
+			tbl.Comment = fmt.Sprintf("低频键聚合：共 %d 键（类型统计不可用）", st.KeyCount)
+		}
+	} else if len(typeParts) > 0 {
 		tbl.Comment = fmt.Sprintf("Redis 键前缀 %s:*，类型 %s，共 %d 键", prefix, strings.Join(typeParts, "/"), st.KeyCount)
 	} else {
 		tbl.Comment = fmt.Sprintf("Redis 键前缀 %s:*，共 %d 键（类型统计不可用）", prefix, st.KeyCount)
