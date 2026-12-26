@@ -16,7 +16,12 @@ OUT_DIR="bin"
 GOCACHE_DIR="${ROOT}/.gocache"
 
 VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
-LDFLAGS="-s -w -X main.Version=${VERSION}"
+# 构建时间注入 version 子命令输出（格式 2026-12-26 13:40:38）。
+# go -ldflags 会对值按空格拆参，空格需以 \' 转义传入链接器（链接器解析
+# 单引号字面量），直接传 "2026-12-26 13:40:38" 会把 -X 截成两个参数
+BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S')"
+BUILD_TIME_ESC="${BUILD_TIME//\'/\'\\\'\'}"
+LDFLAGS="-s -w -X main.Version=${VERSION} -X 'main.BuildTime=${BUILD_TIME_ESC}'"
 
 usage() {
     cat <<EOF
@@ -51,7 +56,7 @@ do_build() {
     echo "==> [2/3] 构建 ${BINARY} ${VERSION} (linux/amd64)"
     mkdir -p "${OUT_DIR}"
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOCACHE="${GOCACHE_DIR}" \
-        go build -ldflags "${LDFLAGS}" -o "${OUT_DIR}/${BINARY}-linux-amd64" ./cmd/datadict
+        go build -ldflags "${LDFLAGS[*]}" -o "${OUT_DIR}/${BINARY}-linux-amd64" ./cmd/datadict
 
     echo "==> [3/3] 清理构建缓存（保留产物）"
     clean_cache

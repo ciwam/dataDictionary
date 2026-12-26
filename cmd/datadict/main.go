@@ -32,6 +32,9 @@ import (
 // Version 编译期注入（-ldflags "-X main.Version=..."）。
 var Version = "dev"
 
+// BuildTime 编译期注入（-ldflags "-X main.BuildTime=..."），格式 2026-12-26 13:40:38。
+var BuildTime = "unknown"
+
 // zhFlagRe 匹配 pflag 帮助行尾的 "(default xxx)" 标注（逐行，?m 模式）。
 var zhFlagRe = regexp.MustCompile(`(?m)\(default (.+?)\)( string| strings| duration| int)?$`)
 
@@ -129,7 +132,7 @@ func newVersionCmd() *cobra.Command {
 		Use:   "version",
 		Short: "打印版本",
 		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Printf("datadict %s\n", Version)
+			fmt.Printf("datadict %s\n构建时间: %s\n", Version, BuildTime)
 		},
 	}
 }
