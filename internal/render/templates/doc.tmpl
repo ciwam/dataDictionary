@@ -12,6 +12,8 @@
 
 {{end}}{{if index .Extra "incomplete"}}> ⚠️ 统计不完整：{{index .Extra "incomplete"}}
 
+{{end}}{{if index .Extra "llm_toc"}}{{index .Extra "llm_toc"}}
+
 {{end}}{{end}}
 {{define "table"}}#### {{.Name}}{{if .Comment}}（{{.Comment | esc | trunc 100}}）{{end}}{{if .Extra.type_badge}} `{{index .Extra "type_badge"}}`{{end}}{{if index .Extra "aliases"}}〔别名: {{index .Extra "aliases"}}〕{{end}}{{if index .Extra "dynamic"}}〔dynamic: {{index .Extra "dynamic"}}〕{{end}}
 
@@ -27,6 +29,8 @@
 {{index .Extra "fk_lines"}}
 {{end}}{{if .Extra.footer_line}}
 {{index .Extra "footer_line"}}
+{{end}}{{if index .Extra "llm_summary"}}
+{{index .Extra "llm_summary"}}
 {{end}}{{end}}
 {{define "indexes"}}| 索引名 | 列 | 类型 | 唯一 |
 |--------|----|------|:----:|

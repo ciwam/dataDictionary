@@ -77,6 +77,8 @@ const (
 	ExtraMetaLine        = "meta_line"         // 标题下的说明引用行（blockquote）
 	ExtraFooterLine      = "footer_line"       // 表尾引用行（行数估计等）
 	ExtraFkLines         = "fk_lines"          // MySQL 外键小节预拼行
+	ExtraLlmSummary      = "llm_summary"       // 表末机器可读摘要（LLM 对比用，人工读表格）
+	ExtraLlmToc          = "llm_toc"           // 库级表清单速览（LLM 导航用）
 	ExtraUnit            = "unit"              // 库标题量词（"张表"/"个集合"）
 	ExtraEndpoint        = "endpoint"          // 数据源连接标识 host:port
 	ExtraKey             = "key"               // 列键标志（PK/UK/IDX/MUL）

@@ -184,6 +184,8 @@ type ReportSource struct {
 // report 非 nil 时在文档末尾追加「附录：采集报告」（§2.6）。
 // 原子写入：先写 outDir/.tmp/ 再 rename（§8.4）。
 func (r *Renderer) Render(catalog *model.Catalog, outDir string, singleFile *bool, report []ReportSource) (files []string, err error) {
+	// LLM 辅助块：库级速览 + 每表机器可读摘要（人类可读的表格并存）
+	annotateLlm(catalog)
 	groups := buildGroups(catalog)
 	// unreported：未落到任何输出文件的报告条目（整源失败的源），追加到 index.md
 	var unreported []ReportSource
