@@ -18,6 +18,7 @@ import (
 	"datadict/internal/config"
 	"datadict/internal/filter"
 	"datadict/internal/logging"
+	"datadict/internal/platform"
 	"datadict/internal/render"
 
 	// 数据源工厂通过 init() 注册进 source registry；未被导入的包不会执行
@@ -228,16 +229,38 @@ func newRunCmd() *cobra.Command {
 		verbose         bool
 		dryRun          bool
 		logFormat       string
+		platformName    string
+		platformCheck   bool
 	)
 	cmd := &cobra.Command{
 		Use:   "run",
 		Short: "连接数据源，采集元数据并生成 Markdown 数据字典",
 		Run: func(cmd *cobra.Command, args []string) {
 			logger := logging.New(logFormat, verbose)
-			cfg, err := config.Load(configPath)
-			if err != nil {
-				logger.Error("config error", "err", err)
-				os.Exit(2)
+			// --platform：使用内置平台数据源（一条命令自动跑，无需配置文件）。
+			// 密码从 Pod 环境变量取（k8s Secret envFrom 注入）；缺失的环境变量
+			// 在此处一次性列出，避免 ${VAR} 展开阶段只报第一个
+			var cfg *config.Config
+			if platformName != "" {
+				cfg = buildPlatformConfig(platformName, logger)
+				if cfg == nil {
+					os.Exit(2)
+				}
+				// 连通预检：跑采集前先验证各源账号密码可连（--platform-check
+				// 单独用则只检查不采集）。任一源失败即退出码 2，不进入采集
+				if ok := checkPlatform(cfg, platformName, logger); !ok {
+					os.Exit(2)
+				}
+				if platformCheck {
+					return
+				}
+			} else {
+				var err error
+				cfg, err = config.Load(configPath)
+				if err != nil {
+					logger.Error("config error", "err", err)
+					os.Exit(2)
+				}
 			}
 
 			// flag 三态判定：仅显式传入时覆盖配置（§7.2）。
@@ -424,6 +447,8 @@ func newRunCmd() *cobra.Command {
 	fl.BoolVar(&emitFull, "emit-full-comments", false, "文档尾部追加完整注释清单（覆盖配置）")
 	fl.BoolVar(&dumpModel, "dump-model", false, "额外输出归一化模型 model.json")
 	fl.BoolVar(&dryRun, "dry-run", false, "仅解析校验配置并打印数据源清单，不连库")
+	fl.StringVar(&platformName, "platform", "", "内置平台数据源预设（"+strings.Join(platform.Names(), "/")+"），无需配置文件")
+	fl.BoolVar(&platformCheck, "platform-check", false, "仅检查内置平台各数据源的连通性与账号密码，不采集（需配合 --platform）")
 	fl.BoolVarP(&verbose, "verbose", "v", false, "输出调试日志")
 	fl.StringVar(&logFormat, "log-format", "text", "日志格式: text | json")
 	return cmd

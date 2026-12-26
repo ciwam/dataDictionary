@@ -167,10 +167,15 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+	return LoadBytes(data)
+}
+
+// LoadBytes 从字节流加载配置（Load 的核心逻辑；--platform 内置预设复用）。
+func LoadBytes(data []byte) (*Config, error) {
 	// 先解析原始文本：记录顶层键是否显式出现，并对配置树做 ${VAR} 展开
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
+		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	estimateSet := topLevelKeyPresent(&root, "estimate_row_count")
 	if err := expandNode(&root); err != nil {
@@ -185,7 +190,7 @@ func Load(path string) (*Config, error) {
 	dec.KnownFields(true)
 	cfg := &Config{}
 	if err := dec.Decode(cfg); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
+		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	cfg.EstimateRowCountSet = estimateSet
 	cfg.applyDefaults()
