@@ -112,7 +112,7 @@ func main() {
 	}
 	// 隐藏 completion 命令（纯英文且非目标功能；保留 help 子命令供查询）
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
-	rootCmd.AddCommand(newRunCmd(), newValidateCmd(), newVersionCmd())
+	rootCmd.AddCommand(newRunCmd(), newValidateCmd(), newVersionCmd(), newInitCmd())
 	rootCmd.PersistentFlags().BoolP("help", "h", false, "显示帮助信息")
 	rootCmd.InitDefaultHelpFlag()
 	rootCmd.InitDefaultHelpCmd()
