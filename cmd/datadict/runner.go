@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"datadict/internal/collect"
 	"datadict/internal/config"
 	"datadict/internal/model"
@@ -21,10 +19,13 @@ import (
 	"datadict/internal/source/mysql"
 )
 
-// buildPlatformConfig 从内置平台预设构造 Config：地址/库名写死在预设里，
-// 密码占位符 ${VAR} 走 LoadBytes 的同一套展开与校验。凭据解析顺序：
+// buildPlatformConfig 从内置平台预设构造 Config。凭据解析顺序：
 // 环境变量（Pod envFrom 注入）→ kubectl 从集群 Secret 兜底读取（宿主机场景），
 // 两处都取不到才报错。
+// 不走「marshal 成 YAML 再 LoadBytes 解析」：yaml.Marshal 会把零值字段
+// （estimate_row_count: false 等）一并输出，LoadBytes 的 deprecated 键
+// 检测会把 row_count_mode 强制置 off，行数全部丢失。直接对 Sources 做
+// ${VAR} 环境变量替换后原样使用（LoadBytes 的展开只服务配置文件路径）。
 func buildPlatformConfig(name string, logger *slog.Logger) *config.Config {
 	preset, err := platform.Get(name)
 	if err != nil {
@@ -35,18 +36,30 @@ func buildPlatformConfig(name string, logger *slog.Logger) *config.Config {
 		logger.Error("platform 凭据解析失败", "platform", name, "err", err)
 		return nil
 	}
-	cfg := &config.Config{Sources: preset.Sources}
-	data, err := yaml.Marshal(cfg)
-	if err != nil {
-		logger.Error("platform config marshal", "err", err)
-		return nil
+	// ${VAR} 占位符 → 环境变量值（ResolveEnv 已保证全部可解析）
+	for i := range preset.Sources {
+		sc := &preset.Sources[i]
+		sc.User = os.ExpandEnv(sc.User)
+		sc.Password = os.ExpandEnv(sc.Password)
 	}
-	loaded, err := config.LoadBytes(data)
-	if err != nil {
+	cfg := &config.Config{Sources: preset.Sources}
+	// 与 config.LoadBytes 同款默认值填充与校验（不含 ${VAR} 展开与
+	// deprecated 键检测——两者对预设场景均不适用）
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
 		logger.Error("platform config invalid", "err", err)
 		return nil
 	}
-	return loaded
+	// 全局 mysql/mongo 默认值注入各源（与配置文件路径的 applyDefaults 同口径）
+	for i := range cfg.Sources {
+		sc := &cfg.Sources[i]
+		switch sc.Type {
+		case "mysql":
+			*sc = mysql.SetDefaults(*sc, cfg.Mysql)
+		case "mongo":
+			*sc = mongo.SetDefaults(*sc, cfg.Mongo)
+		}
+	}
+	return cfg
 }
 
 // applyDefaults 把全局默认值注入各数据源配置。

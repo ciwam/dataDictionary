@@ -193,8 +193,7 @@ func LoadBytes(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	cfg.EstimateRowCountSet = estimateSet
-	cfg.applyDefaults()
-	if err := cfg.validate(); err != nil {
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
 		return nil, err
 	}
 	for i := range cfg.Sources {
@@ -206,6 +205,13 @@ func LoadBytes(data []byte) (*Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// ApplyDefaultsAndValidate 填充默认值并校验（LoadBytes 的后半段；
+// --platform 内置预设不经 YAML 往返，直接调用本方法）。
+func (c *Config) ApplyDefaultsAndValidate() error {
+	c.applyDefaults()
+	return c.validate()
 }
 
 // topLevelKeyPresent 判断顶层 mapping 是否显式出现某键（基于原始文档，
