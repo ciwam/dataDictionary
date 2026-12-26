@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -300,6 +301,10 @@ func assembleTables(ctx context.Context, schema string, tables []rawTable, colum
 					tbl.Extra[model.ExtraFooterLine] = fmt.Sprintf("> 行数估计：约 %d（information_schema，误差可达 ±40%%）", tbl.RowCount)
 				}
 			}
+		} else if tbl.Type == "table" && c.log.Enabled(context.Background(), slog.LevelDebug) {
+			// 诊断：TABLE_ROWS 为 NULL 的场景（无统计信息/权限不足/视图），
+			// 只在 debug 日志提示，避免静默丢行数
+			c.log.Debug("TABLE_ROWS 为 NULL", "table", t.Name)
 		}
 
 		if tbl.Type == "view" {

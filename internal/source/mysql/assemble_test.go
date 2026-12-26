@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"log/slog"
 	"testing"
 
 	"datadict/internal/config"
@@ -19,7 +20,7 @@ func TestAssembleTablesColumnsByTable(t *testing.T) {
 		{Table: "orders", Name: "amount", ColumnType: "decimal(10,2)", DataType: "decimal", Nullable: "YES"},
 		{Table: "users", Name: "uid", ColumnType: "int", DataType: "int", Nullable: "NO", Key: "PRI"},
 	}
-	c := &collector{cfg: config.DataSource{Name: "t", RowCountMode: "estimate"}}
+	c := &collector{cfg: config.DataSource{Name: "t", RowCountMode: "estimate"}, log: slog.Default()}
 	got := assembleTables(context.Background(), "agent2_prd", tables, columns, nil, nil, c)
 	if len(got) != 2 {
 		t.Fatalf("want 2 tables, got %d", len(got))
