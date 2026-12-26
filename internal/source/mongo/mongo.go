@@ -1040,6 +1040,12 @@ func statsToColumns(stats map[string]*FieldStat, sampled int64, schema map[strin
 		}
 
 		// 排序类型名（按出现次数降序）
+		// 字段在所有样本中均以 null/空出现时无任何非空类型可推——
+		// 标注 unknown 而非留空（可空列已标「是」，读者可据此区分
+		// 「类型未知」与「有类型但可空」）
+		if len(typeNames) == 0 {
+			typeNames["unknown"] = 1
+		}
 		type names []struct {
 			name string
 			n    int64
@@ -1107,9 +1113,12 @@ func statsToColumns(stats map[string]*FieldStat, sampled int64, schema map[strin
 			Nullable: nullable,
 			Comment:  comment,
 			Extra: map[string]string{
-				model.ExtraOccurrence: fmt.Sprintf("%d/%d", st.Count, sampled),
-				model.ExtraKind:       st.Extra[model.ExtraKind],
+				model.ExtraKind: st.Extra[model.ExtraKind],
 			},
+		}
+		// 仅非 100% 覆盖率才标注出现率（§4.3.4；100% 是常态，标注是噪音）
+		if st.Count < sampled {
+			col.Extra[model.ExtraOccurrence] = fmt.Sprintf("%d/%d", st.Count, sampled)
 		}
 		if requiredSet[p] {
 			col.Nullable = false

@@ -19,7 +19,7 @@
 
 {{end}}| 字段名 | 类型 | 可空 | 默认值 | 键 | 注释 |
 |--------|------|:----:|--------|:--:|------|
-{{range .Columns}}| {{.Name | esc}} | {{.RawType | esc}} | {{nullableCell . | esc}} | {{defaultCell . | esc}} | {{keyFlag .}} | {{.Comment | esc | trunc 120}}{{if .Extra.multi_fields_note}}；{{index .Extra "multi_fields_note" | esc}}{{end}} |
+{{range .Columns}}| {{.Name | esc}} | {{.RawType | esc}} | {{nullableCell . | esc}} | {{defaultCell . | esc}} | {{keyFlag .}} | {{.Comment | esc | trunc 120}}{{if .Comment}}{{if .Extra.multi_fields_note}}；{{end}}{{end}}{{if .Extra.multi_fields_note}}{{index .Extra "multi_fields_note" | esc}}{{end}} |
 {{end}}
 {{if .Indexes}}**索引：**
 {{template "indexes" .Indexes}}

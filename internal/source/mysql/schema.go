@@ -245,7 +245,7 @@ func assembleTables(ctx context.Context, schema string, tables []rawTable, colum
 			comment := buildExtraPrefix(rc.Extra)
 			if comment != "" {
 				if col.Comment != "" {
-					col.Comment = comment + "；" + col.Comment
+					col.Comment = comment + col.Comment
 				} else {
 					col.Comment = strings.TrimSuffix(comment, "；")
 				}
