@@ -14,6 +14,13 @@ import (
 	"datadict/internal/config"
 )
 
+// SecretRef 单个凭据的 k8s Secret 来源。
+type SecretRef struct {
+	Namespace string
+	Name      string
+	Key       string
+}
+
 // Preset 一个平台的内置数据源清单。
 type Preset struct {
 	// Description 平台说明（帮助信息展示）
@@ -23,15 +30,11 @@ type Preset struct {
 	Sources []config.DataSource
 	// RequiredEnv 运行所需的环境变量清单（缺失时给出明确提示）
 	RequiredEnv []string
-	// Secret 凭据所在 k8s Secret：环境变量缺失时自动经 kubectl 从这里取值
-	//（master 节点宿主机有 kubectl 与权限；Pod 内通常已有 envFrom 注入，
-	// 此通道作为兜底）。
-	Secret struct {
-		Namespace string
-		Name      string
-		// Keys 环境变量名 -> Secret 键名
-		Keys map[string]string
-	}
+	// SecretRefs 环境变量名 -> Secret 来源（不同凭据可来自不同 Secret，
+	// 如 seaf 的 MySQL/Mongo/Redis 在 abop-secrets、ES 在 global-secrets）。
+	// 环境变量缺失时自动经 kubectl 从这里取值（master 节点宿主机有 kubectl
+	// 与权限；Pod 内通常已有 envFrom 注入，此通道作为兜底）。
+	SecretRefs map[string]SecretRef
 }
 
 // presets 内置平台注册表。
@@ -82,21 +85,21 @@ func (p Preset) ResolveEnv() error {
 	if len(missing) == 0 {
 		return nil
 	}
-	if p.Secret.Name == "" {
+	if len(p.SecretRefs) == 0 {
 		return fmt.Errorf("环境变量缺失且无 Secret 兜底配置: %v", missing)
 	}
 	// kubectl 可用性检查
 	if _, err := exec.LookPath("kubectl"); err != nil {
-		return fmt.Errorf("环境变量 %v 缺失，且本机无 kubectl 无法从 Secret %s/%s 兜底读取", missing, p.Secret.Namespace, p.Secret.Name)
+		return fmt.Errorf("环境变量 %v 缺失，且本机无 kubectl 无法从集群 Secret 兜底读取", missing)
 	}
 	for _, env := range missing {
-		key := env
-		if k, ok := p.Secret.Keys[env]; ok {
-			key = k
+		ref, ok := p.SecretRefs[env]
+		if !ok {
+			return fmt.Errorf("环境变量 %s 缺失且无对应 Secret 兜底配置", env)
 		}
-		val, err := readSecretKey(p.Secret.Namespace, p.Secret.Name, key)
+		val, err := readSecretKey(ref.Namespace, ref.Name, ref.Key)
 		if err != nil {
-			return fmt.Errorf("从 Secret %s/%s 读取 %s 失败: %w", p.Secret.Namespace, p.Secret.Name, key, err)
+			return fmt.Errorf("从 Secret %s/%s 读取 %s 失败: %w", ref.Namespace, ref.Name, ref.Key, err)
 		}
 		// os.Setenv 只在进程内生效，不落盘不打印
 		if err := os.Setenv(env, val); err != nil {
@@ -141,19 +144,19 @@ func init() {
 func seafPreset() Preset {
 	p := Preset{
 		Description: "seaf 智能体平台（component 命名空间：mysql/mongo/redis/es）",
-		RequiredEnv: []string{"MYSQL_USER", "MYSQL_PASSWORD", "MONGODB_USERNAME", "MONGODB_PASSWORD", "REDIS_PASSWORD", "ELASTICSEARCH_USERNAME", "ELASTICSEARCH_PASSWORD"},
-		// 凭据兜底通道：环境变量缺失时经 kubectl 从该 Secret 读取（§下 fetchMissing）
-	}
-	p.Secret.Namespace = "component"
-	p.Secret.Name = "abop-secrets"
-	p.Secret.Keys = map[string]string{
-		"MYSQL_USER":             "MYSQL_USER",
-		"MYSQL_PASSWORD":         "MYSQL_PASSWORD",
-		"MONGODB_USERNAME":       "MONGODB_USERNAME",
-		"MONGODB_PASSWORD":       "MONGODB_PASSWORD",
-		"REDIS_PASSWORD":         "REDIS_PASSWORD",
-		"ELASTICSEARCH_USERNAME": "ELASTICSEARCH_USERNAME",
-		"ELASTICSEARCH_PASSWORD": "ELASTICSEARCH_PASSWORD",
+		RequiredEnv: []string{"MYSQL_USER", "MYSQL_PASSWORD", "MONGODB_USERNAME", "MONGODB_PASSWORD", "REDIS_PASSWORD", "ELASTIC_PASSWORD"},
+		// 凭据兜底通道：环境变量缺失时经 kubectl 从对应 Secret 读取。
+		// 注意 ES 密码在 global-secrets/elastic-password（abop-secrets 里的
+		// ELASTICSEARCH_PASSWORD 与实际不符——ES 实际是 8.17.0，密码以
+		// StatefulSet 注入的 ELASTIC_PASSWORD 为准）。
+		SecretRefs: map[string]SecretRef{
+			"MYSQL_USER":             {Namespace: "component", Name: "abop-secrets", Key: "MYSQL_USER"},
+			"MYSQL_PASSWORD":         {Namespace: "component", Name: "abop-secrets", Key: "MYSQL_PASSWORD"},
+			"MONGODB_USERNAME":       {Namespace: "component", Name: "abop-secrets", Key: "MONGODB_USERNAME"},
+			"MONGODB_PASSWORD":       {Namespace: "component", Name: "abop-secrets", Key: "MONGODB_PASSWORD"},
+			"REDIS_PASSWORD":         {Namespace: "component", Name: "abop-secrets", Key: "REDIS_PASSWORD"},
+			"ELASTIC_PASSWORD":       {Namespace: "component", Name: "global-secrets", Key: "elastic-password"},
+		},
 	}
 	p.Sources = []config.DataSource{
 			{
@@ -189,8 +192,10 @@ func seafPreset() Preset {
 				Name: "seaf-es",
 				Type: "es",
 				Addresses: []string{"http://10.97.149.0:9200"}, // zsk-elasticsearch.component.svc
-				User: "${ELASTICSEARCH_USERNAME}",
-				Password: "${ELASTICSEARCH_PASSWORD}",
+				// 实际为 ES 8.17.0（非 7.16.2）；用户名固定 elastic，
+				// 密码取 StatefulSet 真实注入的 ELASTIC_PASSWORD
+				User: "elastic",
+				Password: "${ELASTIC_PASSWORD}",
 				ExcludeIndices: []string{`^\..*`},
 			},
 		}
