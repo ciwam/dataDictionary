@@ -231,12 +231,7 @@ func assembleTables(ctx context.Context, schema string, tables []rawTable, colum
 			}
 			// 默认值归一（§3.2.6）：NULL 不可区分，统一按字面 NULL
 			if rc.Default.Valid {
-				col.Default = rc.Default.String
-				if col.Default == "" {
-					col.Default = "''" // 空串字面量
-				} else if strings.EqualFold(col.Default, "NULL") {
-					col.Default = "NULL"
-				}
+				col.Default = normalizeColumnDefault(rc.Default.String)
 				col.DefaultSet = true
 			} else {
 				col.Default = "NULL"
@@ -314,6 +309,34 @@ func assembleTables(ctx context.Context, schema string, tables []rawTable, colum
 		}
 	}
 	return append(base, views...)
+}
+
+// normalizeColumnDefault 清洗 COLUMN_DEFAULT 原生输出（§3.2.6 归一）：
+//   - MySQL 8 表达式默认值形如 _utf8mb4\'{}\'（字符集前缀 + 转义引号包裹，
+//     驱动读到的原始值含反斜杠），清洗为字面值 {}——前缀与转义对读者
+//     无增量信息
+//   - 空串 → ''（字面空串展示）
+//   - NULL（大小写不敏感）→ NULL
+func normalizeColumnDefault(raw string) string {
+	s := raw
+	if strings.HasPrefix(s, "_") {
+		// 表达式默认值：_charset\'literal\'，以 \' 为定界
+		if i := strings.Index(s, `\'`); i > 0 {
+			body := s[i+2:]
+			body = strings.TrimSuffix(body, `\'`)
+			body = strings.ReplaceAll(body, `\'`, `'`) // 内部转义引号还原
+			body = strings.ReplaceAll(body, `\\`, `\`)
+			s = body
+		}
+	}
+	switch {
+	case s == "":
+		return "''"
+	case strings.EqualFold(s, "NULL"):
+		return "NULL"
+	default:
+		return s
+	}
 }
 
 // buildExtraPrefix 把 EXTRA 值映射为中文标注前缀（§3.2.3）。

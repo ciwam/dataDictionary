@@ -611,10 +611,16 @@ func normalizeRedisType(t string) string {
 const sampleKeyMemLimit = 65536 // 64KB，与 string 分支口径一致
 
 // sampleKeyFields 对单个键采样推断字段集合（§5.4）。
+// fieldFieldLimit：容器内 field 取样上限，与「每前缀抽几个键」（sample_size）
+// 解耦——真实键的 field 数与键分布无关（如 seaf 链式调用日志单键 22 个
+// field，10 上限会漏采一半以上），固定 50 覆盖绝大多数业务 hash/stream，
+// HSCAN 有界读开销可控。
+const fieldSampleLimit = 50
+
 func (c *collector) sampleKeyFields(ctx context.Context, client redis.UniversalClient, key, typ string) (map[string]string, error) {
 	ctx2, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	n := int64(c.cfg.SampleSize)
+	n := int64(fieldSampleLimit)
 	fields := map[string]string{}
 	if typ != "string" {
 		// 内存保护：非 string 分支同样先估算键内存，超大键只记录类型占位
