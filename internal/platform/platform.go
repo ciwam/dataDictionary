@@ -131,31 +131,8 @@ func readSecretKey(namespace, name, key string) (string, error) {
 
 func init() {
 	register("seaf", seafPreset)
-	register("im", func() Preset { return imPreset("im", imCluster1) })
-	register("im2", func() Preset { return imPreset("im2", imCluster2) })
-}
-
-// imCluster 定义一套 im 环境的四源 ClusterIP（两套环境同部署模板、凭据
-// 完全一致，仅 ClusterIP 与 MySQL 库清单不同）。
-type imCluster struct {
-	mysql, mongo, redis, es string
-}
-
-// imCluster1 ccwork-im-01 节点环境（MySQL 11 业务库，Redis 5.0.12）。
-var imCluster1 = imCluster{
-	mysql: "10.99.166.232",
-	mongo: "10.105.255.62",
-	redis: "10.111.244.87",
-	es:    "10.105.243.103",
-}
-
-// imCluster2 192.168.199.23 节点环境（MySQL 12 业务库，多 db_jarvis；
-// Redis 6.2.19 在基线内）。
-var imCluster2 = imCluster{
-	mysql: "10.104.20.213",
-	mongo: "10.106.98.80",
-	redis: "10.105.193.137",
-	es:    "10.103.168.119",
+	register("im", func() Preset { return imPreset("im") })
+	register("im2", func() Preset { return imPreset("im2") })
 }
 
 // imPreset im 平台（ccwork-360 命名空间：mysql/mongo/redis/es）。
@@ -172,13 +149,18 @@ var imCluster2 = imCluster{
 // Mongo/ES 密码含 $、!、& 特殊字符，不经 ${VAR} 文本展开误判，走
 // ResolveEnv 的 Secret 兜底通道（与 seaf 同机制）。
 //
-// 地址用 ClusterIP（与 seaf 同理：宿主机可达 ClusterIP、不可解析 Service DNS）。
-// MySQL 库清单不设 include：两环境各自 SHOW DATABASES 有差（im2 多
+// 地址：ClusterIP 每环境部署时动态分配，不内置——环境变量
+// IM_MYSQL_HOST / IM_MONGO_HOST / IM_REDIS_HOST / IM_ES_HOST 必填
+// （也接受 Service DNS 域名，Pod 内执行时用域名免维护）。
+// MySQL 库清单不设 include：各环境 SHOW DATABASES 有差（如 im2 多
 // db_jarvis），全量采集 + 内置系统库跳过即可自适应。
-func imPreset(name string, c imCluster) Preset {
+func imPreset(name string) Preset {
 	p := Preset{
 		Description: fmt.Sprintf("im 平台 %s 实例（ccwork-360 命名空间：mysql/mongo/redis/es）", name),
-		RequiredEnv: []string{"MYSQL_ROOT_PASSWORD", "REDIS_PASSWORD", "IM_MONGO_PASSWORD", "IM_ES_PASSWORD"},
+		RequiredEnv: []string{
+			"IM_MYSQL_HOST", "IM_MONGO_HOST", "IM_REDIS_HOST", "IM_ES_HOST",
+			"MYSQL_ROOT_PASSWORD", "REDIS_PASSWORD", "IM_MONGO_PASSWORD", "IM_ES_PASSWORD",
+		},
 		SecretRefs: map[string]SecretRef{
 			"MYSQL_ROOT_PASSWORD": {Namespace: "ccwork-360", Name: "ccwork-password", Key: "MYSQL_ROOT_PASSWORD"},
 			"REDIS_PASSWORD":      {Namespace: "ccwork-360", Name: "ccwork-password", Key: "REDIS_PASSWORD"},
@@ -189,7 +171,7 @@ func imPreset(name string, c imCluster) Preset {
 			{
 				Name:     name + "-mysql",
 				Type:     "mysql",
-				Host:     c.mysql, // mysql-server.ccwork-360.svc
+				Host:     "${IM_MYSQL_HOST}",
 				Port:     3306,
 				User:     "root",
 				Password: "${MYSQL_ROOT_PASSWORD}",
@@ -197,7 +179,7 @@ func imPreset(name string, c imCluster) Preset {
 			{
 				Name:     name + "-mongo",
 				Type:     "mongo",
-				Host:     c.mongo, // mongodb-server.ccwork-360.svc
+				Host:     "${IM_MONGO_HOST}",
 				Port:     27017,
 				User:     "kookk",
 				Password: "${IM_MONGO_PASSWORD}",
@@ -208,7 +190,7 @@ func imPreset(name string, c imCluster) Preset {
 				Name:     name + "-redis",
 				Type:     "redis",
 				Mode:     "standalone",
-				Host:     c.redis, // redis-server.ccwork-360.svc
+				Host:     "${IM_REDIS_HOST}",
 				Port:     6379,
 				Password: "${REDIS_PASSWORD}",
 				// DB nil → 默认 -1 遍历所有 db
@@ -216,7 +198,7 @@ func imPreset(name string, c imCluster) Preset {
 			{
 				Name:     name + "-es",
 				Type:     "es",
-				Addresses: []string{"http://" + c.es + ":9200"}, // elasticsearch-server.ccwork-360.svc
+				Addresses: []string{"http://${IM_ES_HOST}:9200"},
 				User:     "elastic",
 				Password: "${IM_ES_PASSWORD}",
 				ExcludeIndices: []string{`^\..*`},
