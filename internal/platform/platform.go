@@ -228,7 +228,9 @@ func readSecretKey(namespace, name, key string) (string, error) {
 		// 非 base64（值形态变化）按原样使用
 		return raw, nil
 	}
-	return string(decoded), nil
+	// Secret 值常因创建时 echo 带入尾部换行（echo "xxx" | base64 会把
+	// \n 一起编码），密码类值必须 Trim——换行当密码一部分必然 WRONGPASS
+	return strings.TrimSpace(string(decoded)), nil
 }
 
 func init() {
@@ -305,6 +307,10 @@ func imPreset(name string) Preset {
 				User:     "kookk",
 				Password: "${IM_MONGO_PASSWORD}",
 				AuthSource: "admin",
+				// 副本集成员注册的是 Pod 内部地址，直连模式（与应用配置的
+				// ?connect=direct 一致）绕过副本集发现，避免驱动自动跟随
+				// 到 127.0.0.1 导致 server selection timeout
+				URLParams: map[string]string{"connect": "direct"},
 				ExcludeDatabases: []string{`^(admin|local|config)$`},
 			},
 			{

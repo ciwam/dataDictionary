@@ -99,6 +99,9 @@ type DataSource struct {
 	// MySQL / Mongo
 	Database         string   `yaml:"database"`
 	AuthSource       string   `yaml:"auth_source"`
+	// URLParams 附加连接参数（mongo 副本集直连 ?connect=direct 等场景；
+	// 装配进 URI query。值为明文——不含密码，密码走 Password 字段）
+	URLParams        map[string]string `yaml:"url_params,omitempty"`
 	IncludeDatabases []string `yaml:"include_databases"`
 	ExcludeDatabases []string `yaml:"exclude_databases"`
 	IncludeTables    []string `yaml:"include_tables"`

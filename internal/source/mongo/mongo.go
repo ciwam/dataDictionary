@@ -164,10 +164,18 @@ func (c *collector) uri() string {
 	if authSource == "" {
 		authSource = "admin"
 	}
-	u.RawQuery = "authSource=" + url.QueryEscape(authSource)
+	q := url.Values{}
+	q.Set("authSource", authSource)
 	if c.cfg.TLS != nil && *c.cfg.TLS {
-		u.RawQuery += "&tls=true"
+		q.Set("tls", "true")
 	}
+	// 附加连接参数（url_params，§7.1）：副本集直连 ?connect=direct 等
+	for k, v := range c.cfg.URLParams {
+		if q.Get(k) == "" {
+			q.Set(k, v)
+		}
+	}
+	u.RawQuery = q.Encode()
 	return u.String()
 }
 
