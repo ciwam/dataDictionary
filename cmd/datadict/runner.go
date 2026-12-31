@@ -43,6 +43,11 @@ func buildPlatformConfig(name string, logger *slog.Logger) (*config.Config, func
 		sc := &preset.Sources[i]
 		sc.User = os.ExpandEnv(sc.User)
 		sc.Password = os.ExpandEnv(sc.Password)
+		// 地址同样经 ${VAR} 展开（IM_*_HOST 由 ResolveServiceDNS 写入）
+		sc.Host = os.ExpandEnv(sc.Host)
+		for j := range sc.Addresses {
+			sc.Addresses[j] = os.ExpandEnv(sc.Addresses[j])
+		}
 	}
 	cfg := &config.Config{Sources: preset.Sources}
 	// 与 config.LoadBytes 同款默认值填充与校验（不含 ${VAR} 展开与
