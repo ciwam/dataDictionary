@@ -1,6 +1,6 @@
 // MySQL 同构分表合并（渲染层）：按月分表（如 t_user_stat_dept_202504 ~
 // t_user_stat_dept_203612）结构完全相同时合并为一张逻辑表展示，行数合计。
-// 只影响渲染输出，采集模型与行数模式逻辑不变。
+// 调用方须保证只影响渲染副本（mergeDatabasesForRender），采集模型原样保留。
 package render
 
 import (
@@ -35,11 +35,15 @@ func splitMonthSuffix(name string) (prefix, suffix string, ok bool) {
 	return prefix, suffix, true
 }
 
-// partitionSignature 表结构指纹：列定义 + 索引（索引名不含——分表索引名
-// 通常内嵌表名，如 t_x_cid_index vs t_y_cid_index，按列集/唯一性/方法比较）。
-// 外键不参与：含外键的表直接不参与合并（外键引用名按表各不相同，合并后失真）。
+// partitionSignature 表结构指纹：引擎 + 列定义 + 索引（索引名不含——分表
+// 索引名通常内嵌表名，如 t_x_cid_index vs t_y_cid_index，按列集/唯一性/方法
+// 比较）。引擎参与比较：中途 DDL 换存储引擎（InnoDB→MyISAM）属结构漂移，
+// 不应被合并掩盖。列级 collation 未入模型（COLUMN_TYPE 不含），此类漂移
+// 检测不到，属已知局限。外键不参与：含外键的表直接不参与合并（外键引用名
+// 按表各不相同，合并后失真）。
 func partitionSignature(t *model.Table) string {
 	var b strings.Builder
+	fmt.Fprintf(&b, "E|%s\n", t.Engine)
 	for _, c := range t.Columns {
 		fmt.Fprintf(&b, "C|%s|%s|%v|%v|%s|%v|%s|%s\n",
 			c.Name, c.RawType, c.Nullable, c.DefaultSet, c.Default,
@@ -52,13 +56,29 @@ func partitionSignature(t *model.Table) string {
 	return b.String()
 }
 
+// mergeDatabasesForRender 渲染前对 catalog 的库做分表合并。在副本上操作：
+// Tables 切片浅拷贝（成员表本身不被修改，只从输出序列移除），catalog 原始
+// 采集模型保持完整（--dump-model 输出的 model.json 不丢失分表明细）。
+func mergeDatabasesForRender(catalog *model.Catalog) {
+	for i := range catalog.Databases {
+		db := &catalog.Databases[i]
+		if db.Type != "mysql" {
+			continue
+		}
+		tables := make([]model.Table, len(db.Tables))
+		copy(tables, db.Tables)
+		db.Tables = tables
+		mergePartitionTables(db)
+	}
+}
+
 // mergePartitionTables 对库内满足「前缀+YYYYMM 命名、结构签名一致、无外键、
 // ≥2 张」的分组表合并为一张逻辑表（名称 前缀*），放在首个成员的位置。
 // 同前缀但结构签名不同的分组各自独立判断（结构漂移不被合并掩盖）。
+// 前置条件：db.Tables 已是可改写的副本。
 func mergePartitionTables(db *model.Database) {
 	type gk struct{ prefix, sig string }
 	groups := map[gk][]int{}
-	var order []gk
 	for i := range db.Tables {
 		t := &db.Tables[i]
 		if t.Type != "table" || len(t.ForeignKeys) > 0 || len(t.Columns) == 0 {
@@ -70,13 +90,18 @@ func mergePartitionTables(db *model.Database) {
 		}
 		sig := partitionSignature(t)
 		k := gk{prefix, sig}
-		if _, seen := groups[k]; !seen {
-			order = append(order, k)
-		}
 		groups[k] = append(groups[k], i)
 	}
 	if len(groups) == 0 {
 		return
+	}
+	// 库名下真实存在与逻辑表同名的表（前缀*，MySQL 反引号标识符合法含 *）
+	// 时该逻辑表放弃合并，避免输出重名（目录与锚点重复）
+	logical := map[string]bool{}
+	for k := range groups {
+		if len(groups[k]) >= 2 {
+			logical[k.prefix+"*"] = true
+		}
 	}
 	groupOf := map[int]gk{}
 	for k, idxs := range groups {
@@ -84,13 +109,27 @@ func mergePartitionTables(db *model.Database) {
 			groupOf[i] = k
 		}
 	}
+	blocked := map[string]bool{}
+	for i := range db.Tables {
+		if _, isMember := groupOf[i]; isMember {
+			continue
+		}
+		if logical[db.Tables[i].Name] {
+			blocked[db.Tables[i].Name] = true
+		}
+	}
+	// 同前缀的结构分组数（用于漂移提示）
+	groupsPerPrefix := map[string]int{}
+	for k := range groups {
+		groupsPerPrefix[k.prefix]++
+	}
 
 	emitted := map[string]bool{} // 已输出的逻辑表名（含未合并的原表名），防重名覆盖
 	merged := map[gk]bool{}      // 该分组已输出合并表，后续成员直接跳过
 	out := make([]model.Table, 0, len(db.Tables))
 	for i := range db.Tables {
 		k, isMember := groupOf[i]
-		if !isMember || len(groups[k]) < 2 {
+		if !isMember || len(groups[k]) < 2 || blocked[k.prefix+"*"] {
 			emitted[db.Tables[i].Name] = true
 			out = append(out, db.Tables[i])
 			continue
@@ -107,13 +146,15 @@ func mergePartitionTables(db *model.Database) {
 		}
 		emitted[k.prefix+"*"] = true
 		merged[k] = true
-		out = append(out, buildMergedPartitionTable(db, k.prefix, groups[k]))
+		out = append(out, buildMergedPartitionTable(db, k.prefix, groups[k], groupsPerPrefix[k.prefix]))
 	}
 	db.Tables = out
 }
 
 // buildMergedPartitionTable 以首个成员为模板构建合并逻辑表。
-func buildMergedPartitionTable(db *model.Database, prefix string, idxs []int) model.Table {
+// driftedGroups：同前缀的结构分组总数（>1 时说明还有同前缀分表因结构不同
+// 未合并，须在说明行明示，避免读者把标注范围误读为全部同前缀表）。
+func buildMergedPartitionTable(db *model.Database, prefix string, idxs []int, driftedGroups int) model.Table {
 	first := &db.Tables[idxs[0]]
 	m := model.Table{
 		Name:    prefix + "*",
@@ -156,14 +197,26 @@ func buildMergedPartitionTable(db *model.Database, prefix string, idxs []int) mo
 		}
 		m.SizeBytes += t.SizeBytes
 	}
-	m.RowCount = rows
-	// 估算值合计仍是估算；仅当全部成员为精确值（COUNT(*)）时合计才精确
-	m.RowCountExact = allExact && len(idxs) > 0
-
 	n := len(idxs)
-	m.Extra[model.ExtraMetaLine] = fmt.Sprintf("> 按月分表：命名模式 `%sYYYYMM`（%s–%s），共 %d 张分表，结构完全相同；行数为各分表合计", prefix, minSuf, maxSuf, n)
-	m.Extra[model.ExtraPartitionNote] = fmt.Sprintf("按月分表 %s~%s，共 %d 张，结构完全相同", minSuf, maxSuf, n)
-	if unknown > 0 {
+	if unknown == n {
+		// 全部成员无统计信息：行数未知而非 0（未知≠0，TOC 与摘要按 —/缺失呈现）
+		m.RowCount = -1
+		m.RowCountExact = false
+	} else {
+		m.RowCount = rows
+		// 估算值合计仍是估算；仅当全部成员为精确值（COUNT(*)）时合计才精确
+		m.RowCountExact = allExact
+	}
+
+	var note strings.Builder
+	fmt.Fprintf(&note, "> 按月分表：命名模式 `%sYYYYMM`（%s–%s），共 %d 张分表，结构完全相同；行数为各分表合计", prefix, minSuf, maxSuf, n)
+	if driftedGroups > 1 {
+		fmt.Fprintf(&note, "。注意：另有同前缀分表结构不同（如版本升级加列），未合并、单独列出，注意区分")
+	}
+	m.Extra[model.ExtraMetaLine] = note.String()
+	if unknown == n {
+		m.Extra[model.ExtraFooterLine] = fmt.Sprintf("> 行数：未知（%d 张分表均无统计信息；information_schema 估算不可得）", n)
+	} else if unknown > 0 {
 		m.Extra[model.ExtraFooterLine] = fmt.Sprintf("> 行数合计：约 %d（%d 张分表求和，另有 %d 张无统计信息未计入；information_schema 误差可达 ±40%%）", rows, n-unknown, unknown)
 	} else {
 		exact := ""

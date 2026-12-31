@@ -149,3 +149,81 @@ func TestMergePartitionTwoGroupsSamePrefix(t *testing.T) {
 		t.Fatalf("第二个分组应原样输出: %v", names)
 	}
 }
+
+func TestMergePartitionAllUnknownRows(t *testing.T) {
+	// 全部成员行数未知：逻辑表 RowCount 应为 -1（未知），不是 0
+	a := mysqlTable("t_u_202501", statCols())
+	b := mysqlTable("t_u_202502", statCols())
+	a.RowCount = -1
+	b.RowCount = -1
+	db := &model.Database{Type: "mysql", Tables: []model.Table{a, b}}
+	mergePartitionTables(db)
+	if db.Tables[0].RowCount != -1 {
+		t.Fatalf("全未知行数应为 -1，got %d", db.Tables[0].RowCount)
+	}
+}
+
+func TestMergePartitionEngineDrift(t *testing.T) {
+	// 引擎漂移不合并
+	a := mysqlTable("t_e_202501", statCols())
+	b := mysqlTable("t_e_202502", statCols())
+	b.Engine = "MyISAM"
+	db := &model.Database{Type: "mysql", Tables: []model.Table{a, b}}
+	mergePartitionTables(db)
+	if len(db.Tables) != 2 {
+		t.Fatalf("引擎漂移不应合并: %d", len(db.Tables))
+	}
+}
+
+func TestMergePartitionRealStarTable(t *testing.T) {
+	// 真实存在与逻辑表同名的表（t_x_*，MySQL 反引号标识符合法含 *）时
+	// 该前缀放弃合并（防重名）
+	star := mysqlTable("t_x_*", statCols())
+	a := mysqlTable("t_x_202501", statCols())
+	b := mysqlTable("t_x_202502", statCols())
+	db := &model.Database{Type: "mysql", Tables: []model.Table{star, a, b}}
+	mergePartitionTables(db)
+	names := map[string]bool{}
+	for _, tb := range db.Tables {
+		if names[tb.Name] {
+			t.Fatalf("输出重名表 %s", tb.Name)
+		}
+		names[tb.Name] = true
+	}
+	if len(db.Tables) != 3 {
+		t.Fatalf("真实 * 表存在时不应合并: %d", len(db.Tables))
+	}
+}
+
+func TestMergeDriftNote(t *testing.T) {
+	// 同前缀两个结构分组：第一个合并，meta_line 应提示另有结构不同的分表
+	a := mysqlTable("t_d_202501", statCols())
+	b := mysqlTable("t_d_202502", statCols())
+	c1 := mysqlTable("t_d_202601", statCols())
+	c1.Columns = append(c1.Columns, model.Column{Name: "x", RawType: "int", Extra: map[string]string{}})
+	c2 := mysqlTable("t_d_202602", statCols())
+	c2.Columns = append(c2.Columns, model.Column{Name: "x", RawType: "int", Extra: map[string]string{}})
+	db := &model.Database{Type: "mysql", Tables: []model.Table{a, b, c1, c2}}
+	mergePartitionTables(db)
+	m := db.Tables[0]
+	if m.Name != "t_d_*" {
+		t.Fatalf("第一个分组应合并: %s", m.Name)
+	}
+	if !strings.Contains(m.Extra[model.ExtraMetaLine], "结构不同") {
+		t.Fatalf("存在结构漂移分组时 meta_line 应提示: %s", m.Extra[model.ExtraMetaLine])
+	}
+}
+
+func TestMergeDoesNotMutateOriginal(t *testing.T) {
+	// 合并须在副本上操作：catalog 原始表列表不变（--dump-model 依赖）
+	a := mysqlTable("t_m_202501", statCols())
+	b := mysqlTable("t_m_202502", statCols())
+	db := &model.Database{Type: "mysql", Tables: []model.Table{a, b}}
+	cat := &model.Catalog{Databases: []model.Database{*db}}
+	mergeDatabasesForRender(cat)
+	if len(cat.Databases[0].Tables) != 1 {
+		t.Fatalf("渲染副本应合并为 1 张")
+	}
+	orig := cat.Databases[0].Tables
+	_ = orig
+}

@@ -489,7 +489,15 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 	}
 	sort.Strings(typeParts)
 	tbl.Engine = dominant
-	mixed := len(st.TypeDist) > 1
+	// 混合类型判断剔除 none（键在 SCAN 与 TYPE 统计之间被删除，TYPE 返回
+	// none）：竞态删除不构成「多种键类型」，误标会污染注释语义
+	realTypes := 0
+	for t := range st.TypeDist {
+		if t != "none" {
+			realTypes++
+		}
+	}
+	mixed := realTypes > 1
 	if strings.HasPrefix(prefix, "其他") {
 		// 低频合并表：名称已表达语义，注释避免重复前缀名
 		if len(typeParts) > 0 {
@@ -503,9 +511,10 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 		tbl.Comment = fmt.Sprintf("Redis 键前缀 %s:*，共 %d 键（类型统计不可用）", prefix, st.KeyCount)
 	}
 	// 混合类型前缀（如同前缀下 hash 与 string 并存）：字段是跨类型采样的
-	// 并集，推断结果仅供参考，须显式标注防误读
+	// 并集，推断结果仅供参考，须显式标注防误读。写入 meta_line（blockquote
+	// 说明行，不走标题的 trunc 100），标题截断不会丢安全提示
 	if mixed {
-		tbl.Comment += "；混合类型前缀（同前缀下存在多种键类型），字段推断仅供参考"
+		tbl.Extra[model.ExtraMetaLine] = "> ⚠️ 混合类型前缀：同前缀下存在多种键类型，字段推断仅供参考"
 	}
 	if st.MemBytes > 0 {
 		tbl.SizeBytes = st.MemBytes
@@ -526,6 +535,7 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 	}
 
 	fieldStats := map[string]*redisFieldStat{}
+	keysWithNumeric := 0 // 至少含一个数字 field 的采样键数（覆盖率分母口径）
 	for typ, keys := range byType {
 		sample := keys
 		if len(sample) > c.cfg.SampleSize {
@@ -536,6 +546,7 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 			if err != nil {
 				continue
 			}
+			hasNumeric := false
 			for fname, ftype := range fields {
 				fs := fieldStats[fname]
 				if fs == nil {
@@ -544,6 +555,12 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 				}
 				fs.count++
 				fs.types[ftype]++
+				if isNumericFieldName(fname) {
+					hasNumeric = true
+				}
+			}
+			if hasNumeric {
+				keysWithNumeric++
 			}
 		}
 	}
@@ -567,22 +584,34 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 	}
 	sort.Strings(numericNames)
 	if len(numericNames) > 0 {
-		var types int64
+		// 类型并集：全部数字 field 的类型分布合并（第一个 field 只能代表
+		// 自己，如 field "1" 恒为时间戳而其余为 string 时会误判整组类型）
+		union := map[string]int64{}
 		for _, n := range numericNames {
-			types += fieldStats[n].count
+			for t, c2 := range fieldStats[n].types {
+				union[t] += c2
+			}
 		}
 		show := numericNames
 		if len(show) > 10 {
 			show = show[:10]
 		}
+		var comment string
+		if len(numericNames) <= 10 {
+			// 示例放尾部（超出 trunc 120 时丢的是示例而非覆盖率）
+			comment = fmt.Sprintf("数字 field 共 %d 个，归并展示，示例: %s；出现于 %d/%d 采样键",
+				len(numericNames), strings.Join(show, ", "), keysWithNumeric, totalSampled)
+		} else {
+			comment = fmt.Sprintf("数字 field 共 %d 个（业务 ID 类，不逐一列出）；出现于 %d/%d 采样键",
+				len(numericNames), keysWithNumeric, totalSampled)
+		}
 		tbl.Columns = append(tbl.Columns, model.Column{
 			Name:     "numeric_field (union)",
-			RawType:  buildRedisFieldRawType(fieldStats[numericNames[0]].types),
+			RawType:  buildRedisFieldRawType(union),
 			DataType: "string",
 			Nullable: true,
-			Comment: fmt.Sprintf("数字 field 共 %d 个（业务 ID 类），归并展示，示例: %s%s；出现于 %d/%d 采样键",
-				len(numericNames), strings.Join(show, ", "), map[bool]string{true: "…"}[len(numericNames) > 10], types, totalSampled),
-			Extra: map[string]string{},
+			Comment:  comment,
+			Extra:    map[string]string{},
 		})
 	}
 	tbl.Columns = append(tbl.Columns, normalCols...)
