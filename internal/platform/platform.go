@@ -176,6 +176,9 @@ func readSecretKey(namespace, name, key string) (string, error) {
 func init() {
 	register("seaf", seafPreset)
 	register("im", func() Preset { return imPreset("im") })
+	// im2 不对外注册：--platform im 采集失败时由 cmd 层自动回退到
+	// im2 命名重采（两套环境的字典文件名不互相覆盖），用户只面对 im。
+	// 如需强制指定 im2 命名，可用 run --platform im2 --force（内部保留）。
 	register("im2", func() Preset { return imPreset("im2") })
 }
 

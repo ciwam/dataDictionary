@@ -253,9 +253,23 @@ func newRunCmd() *cobra.Command {
 					os.Exit(2)
 				}
 				// 连通预检：跑采集前先验证各源账号密码可连（--platform-check
-				// 单独用则只检查不采集）。任一源失败即退出码 2，不进入采集
+				// 单独用则只检查不采集）。
 				if ok := checkPlatform(cfg, platformName, logger); !ok {
-					os.Exit(2)
+					// im 平台预检失败自动回退 im2 命名重试（另一套环境的字典
+					// 文件名不互相覆盖；预检再次失败则终止）
+					if platformName == "im" && !platformCheck {
+						logger.Warn("im 预检未通过，回退 im2 命名重试", "from", "im", "to", "im2")
+						platformName = "im2"
+						cfg = buildPlatformConfig(platformName, logger)
+						if cfg == nil {
+							os.Exit(2)
+						}
+						if ok := checkPlatform(cfg, platformName, logger); !ok {
+							os.Exit(2)
+						}
+					} else {
+						os.Exit(2)
+					}
 				}
 				if platformCheck {
 					return
