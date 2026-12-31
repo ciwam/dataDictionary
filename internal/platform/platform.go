@@ -131,6 +131,76 @@ func readSecretKey(namespace, name, key string) (string, error) {
 
 func init() {
 	register("seaf", seafPreset)
+	register("im", imPreset)
+}
+
+// imPreset im 平台（ccwork-360 命名空间：mysql/mongo/redis/es）。
+// 凭据统一走集群 Secret ccwork-password（含 MySQL/Redis 两键）与
+// ccwork-extra-password（Mongo/ES 两键——原 Secret 无此二键，部署时
+// 用 kubectl 创建，见 README 或 init 提示）：
+//   - MySQL: root（MySQL 5.7.43）
+//   - Mongo: kookk（Mongo 3.6.21 副本集；凭据在应用 ConfigMap，收进
+//     ccwork-extra-password/mongo-password）
+//   - Redis: （Redis 5.0.12，低于 go-redis v9 声明的 6.0+ 基线，
+//     RESP2 兼容，platform-check 实测为准）
+//   - ES: elastic（7.16.2），ccwork-extra-password/es-password
+//
+// Mongo/ES 密码含 $、!、& 特殊字符，不经 ${VAR} 文本展开误判，走
+// ResolveEnv 的 Secret 兜底通道（与 seaf 同机制）。
+//
+// 地址用 ClusterIP（与 seaf 同理：宿主机可达 ClusterIP、不可解析 Service DNS）。
+func imPreset() Preset {
+	p := Preset{
+		Description: "im 平台（ccwork-360 命名空间：mysql/mongo/redis/es）",
+		RequiredEnv: []string{"MYSQL_ROOT_PASSWORD", "REDIS_PASSWORD", "IM_MONGO_PASSWORD", "IM_ES_PASSWORD"},
+		SecretRefs: map[string]SecretRef{
+			"MYSQL_ROOT_PASSWORD": {Namespace: "ccwork-360", Name: "ccwork-password", Key: "MYSQL_ROOT_PASSWORD"},
+			"REDIS_PASSWORD":      {Namespace: "ccwork-360", Name: "ccwork-password", Key: "REDIS_PASSWORD"},
+			"IM_MONGO_PASSWORD":   {Namespace: "ccwork-360", Name: "ccwork-extra-password", Key: "mongo-password"},
+			"IM_ES_PASSWORD":      {Namespace: "ccwork-360", Name: "ccwork-extra-password", Key: "es-password"},
+		},
+		Sources: []config.DataSource{
+			{
+				Name: "im-mysql",
+				Type: "mysql",
+				Host: "10.99.166.232", // mysql-server.ccwork-360.svc
+				Port: 3306,
+				User: "root",
+				Password: "${MYSQL_ROOT_PASSWORD}",
+				// 11 个业务库（db_audit/db_ccwork/db_cloud/db_cloud_cabinet/
+				// db_dimensions/db_group/db_open/db_plugin/db_rag/db_stat/guac）
+				// 全采：include 留空 + 内置系统库跳过即可
+			},
+			{
+				Name: "im-mongo",
+				Type: "mongo",
+				Host: "10.105.255.62", // mongodb-server.ccwork-360.svc
+				Port: 27017,
+				User: "kookk",
+				Password: "${IM_MONGO_PASSWORD}",
+				AuthSource: "admin",
+				ExcludeDatabases: []string{`^(admin|local|config)$`},
+			},
+			{
+				Name: "im-redis",
+				Type: "redis",
+				Mode: "standalone",
+				Host: "10.111.244.87", // redis-server.ccwork-360.svc
+				Port: 6379,
+				Password: "${REDIS_PASSWORD}",
+				// Redis 5.0：DB nil → 默认 -1 遍历所有 db
+			},
+			{
+				Name: "im-es",
+				Type: "es",
+				Addresses: []string{"http://10.105.243.103:9200"}, // elasticsearch-server.ccwork-360.svc
+				User: "elastic",
+				Password: "${IM_ES_PASSWORD}",
+				ExcludeIndices: []string{`^\..*`},
+			},
+		},
+	}
+	return p
 }
 
 // seafPreset seaf 智能体平台：component 命名空间的四类组件数据源。
