@@ -114,11 +114,9 @@ func (p Preset) ResolveServiceDNS() error {
 		if ip == "" || ip == "None" {
 			return fmt.Errorf("Service %s/%s 的 ClusterIP 无效（%q）", ref.Namespace, ref.Service, ip)
 		}
-		host := fmt.Sprintf("%s:%d", ip, ref.Port)
-		if ref.Scheme != "" {
-			host = ref.Scheme + "://" + host
-		}
-		if err := os.Setenv(ref.Env, host); err != nil {
+		// 只写纯 IP：scheme/port 由预设模板的 Port/Addresses 字段拼接
+		//（写完整地址会与模板二次拼接出现 ip:port:port / http://http:// 重复）
+		if err := os.Setenv(ref.Env, ip); err != nil {
 			return fmt.Errorf("set env %s: %w", ref.Env, err)
 		}
 	}
