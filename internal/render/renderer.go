@@ -185,6 +185,11 @@ type ReportSource struct {
 // 原子写入：先写 outDir/.tmp/ 再 rename（§8.4）。
 func (r *Renderer) Render(catalog *model.Catalog, outDir string, singleFile *bool, report []ReportSource) (files []string, err error) {
 	// LLM 辅助块：库级速览 + 每表机器可读摘要（人类可读的表格并存）
+	// 同构按月分表先合并（t_x_202504…t_x_203612 → t_x*），再生成 LLM 辅助块，
+	// 目录/摘要/明细保持一致
+	for i := range catalog.Databases {
+		mergePartitionTables(&catalog.Databases[i])
+	}
 	annotateLlm(catalog)
 	groups := buildGroups(catalog)
 	// unreported：未落到任何输出文件的报告条目（整源失败的源），追加到 index.md

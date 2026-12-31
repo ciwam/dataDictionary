@@ -489,6 +489,7 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 	}
 	sort.Strings(typeParts)
 	tbl.Engine = dominant
+	mixed := len(st.TypeDist) > 1
 	if strings.HasPrefix(prefix, "其他") {
 		// 低频合并表：名称已表达语义，注释避免重复前缀名
 		if len(typeParts) > 0 {
@@ -500,6 +501,11 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 		tbl.Comment = fmt.Sprintf("Redis 键前缀 %s:*，类型 %s，共 %d 键", prefix, strings.Join(typeParts, "/"), st.KeyCount)
 	} else {
 		tbl.Comment = fmt.Sprintf("Redis 键前缀 %s:*，共 %d 键（类型统计不可用）", prefix, st.KeyCount)
+	}
+	// 混合类型前缀（如同前缀下 hash 与 string 并存）：字段是跨类型采样的
+	// 并集，推断结果仅供参考，须显式标注防误读
+	if mixed {
+		tbl.Comment += "；混合类型前缀（同前缀下存在多种键类型），字段推断仅供参考"
 	}
 	if st.MemBytes > 0 {
 		tbl.SizeBytes = st.MemBytes
@@ -547,50 +553,132 @@ func (c *collector) collectPrefix(ctx context.Context, client redis.UniversalCli
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	// 数字 field（如 hash 里以业务 ID 做 field 的场景：每个键的 field 集合
+	// 各不相同）逐个列出会把字典炸成几十行无信息量的行——归并为一行
+	// numeric_field (union)。
+	var numericNames []string
+	var normalCols []model.Column
 	for _, n := range names {
-		fs := fieldStats[n]
-		// 排序类型（按出现次数降序）
-		type sortedT []struct {
-			name string
-			n    int64
+		if isNumericFieldName(n) {
+			numericNames = append(numericNames, n)
+			continue
 		}
-		var st2 sortedT
-		for t, c2 := range fs.types {
-			st2 = append(st2, struct {
-				name string
-				n    int64
-			}{t, c2})
+		normalCols = append(normalCols, buildRedisFieldCol(n, fieldStats[n], totalSampled))
+	}
+	sort.Strings(numericNames)
+	if len(numericNames) > 0 {
+		var types int64
+		for _, n := range numericNames {
+			types += fieldStats[n].count
 		}
-		sort.Slice(st2, func(i, j int) bool {
-			if st2[i].n != st2[j].n {
-				return st2[i].n > st2[j].n
-			}
-			return st2[i].name < st2[j].name
-		})
-		var typeStrs []string
-		for _, t := range st2 {
-			typeStrs = append(typeStrs, t.name)
+		show := numericNames
+		if len(show) > 10 {
+			show = show[:10]
 		}
-		cover := fs.count
-		if totalSampled > 0 && int64(totalSampled) < fs.count {
-			cover = int64(totalSampled)
-		}
-		comment := fmt.Sprintf("出现于 %d/%d 采样键", fs.count, totalSampled)
 		tbl.Columns = append(tbl.Columns, model.Column{
-			Name:     n,
-			RawType:  strings.Join(typeStrs, "|"),
-			DataType: normalizeRedisType(typeStrs[0]),
-			Nullable: int64(totalSampled) > 0 && cover < int64(totalSampled),
-			Comment:  comment,
+			Name:     "numeric_field (union)",
+			RawType:  buildRedisFieldRawType(fieldStats[numericNames[0]].types),
+			DataType: "string",
+			Nullable: true,
+			Comment: fmt.Sprintf("数字 field 共 %d 个（业务 ID 类），归并展示，示例: %s%s；出现于 %d/%d 采样键",
+				len(numericNames), strings.Join(show, ", "), map[bool]string{true: "…"}[len(numericNames) > 10], types, totalSampled),
+			Extra: map[string]string{},
+		})
+	}
+	tbl.Columns = append(tbl.Columns, normalCols...)
+	// 空字段兜底：全部采样键 field 都推断不出（如空 stream/空 hash/大键占位）
+	// 时给占位行，字典不出现空字段表
+	if len(tbl.Columns) == 0 {
+		tbl.Columns = append(tbl.Columns, model.Column{
+			Name:     "（无字段信息）",
+			RawType:  "—",
+			Nullable: true,
+			Comment:  "采样键均未推断出字段（空容器键、大键占位或采样失败）",
 			Extra:    map[string]string{},
 		})
 	}
 	return tbl
 }
 
+// isNumericFieldName field 名是否纯数字（业务 ID 做 field 的典型形态）。
+func isNumericFieldName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 type redisFieldStat struct {
 	count int64
 	types map[string]int64
+}
+
+// buildRedisFieldCol 单个 field 的统计 → 字段列。
+func buildRedisFieldCol(name string, fs *redisFieldStat, totalSampled int) model.Column {
+	type sortedT []struct {
+		name string
+		n    int64
+	}
+	var st2 sortedT
+	for t, c2 := range fs.types {
+		st2 = append(st2, struct {
+			name string
+			n    int64
+		}{t, c2})
+	}
+	sort.Slice(st2, func(i, j int) bool {
+		if st2[i].n != st2[j].n {
+			return st2[i].n > st2[j].n
+		}
+		return st2[i].name < st2[j].name
+	})
+	var typeStrs []string
+	for _, t := range st2 {
+		typeStrs = append(typeStrs, t.name)
+	}
+	cover := fs.count
+	if totalSampled > 0 && int64(totalSampled) < fs.count {
+		cover = int64(totalSampled)
+	}
+	return model.Column{
+		Name:     name,
+		RawType:  strings.Join(typeStrs, "|"),
+		DataType: normalizeRedisType(typeStrs[0]),
+		Nullable: int64(totalSampled) > 0 && cover < int64(totalSampled),
+		Comment:  fmt.Sprintf("出现于 %d/%d 采样键", fs.count, totalSampled),
+		Extra:    map[string]string{},
+	}
+}
+
+// buildRedisFieldRawType 多个 field 的类型并集（降序）→ RawType。
+func buildRedisFieldRawType(types map[string]int64) string {
+	type sortedT []struct {
+		name string
+		n    int64
+	}
+	var st2 sortedT
+	for t, c2 := range types {
+		st2 = append(st2, struct {
+			name string
+			n    int64
+		}{t, c2})
+	}
+	sort.Slice(st2, func(i, j int) bool {
+		if st2[i].n != st2[j].n {
+			return st2[i].n > st2[j].n
+		}
+		return st2[i].name < st2[j].name
+	})
+	var parts []string
+	for _, t := range st2 {
+		parts = append(parts, t.name)
+	}
+	return strings.Join(parts, "|")
 }
 
 func normalizeRedisType(t string) string {

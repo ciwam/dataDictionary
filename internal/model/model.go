@@ -94,4 +94,5 @@ const (
 	ExtraAliases         = "aliases"           // ES 索引别名
 	ExtraTemplate        = "template"          // ES 命中模板
 	ExtraPipeline        = "pipeline"          // Mongo 视图 pipeline 折叠块
+	ExtraPartitionNote   = "partition_note"    // MySQL 同构分表合并说明
 )
