@@ -53,8 +53,9 @@ func main() {
 		// 自定义帮助模板：全中文输出（cobra 默认模板的 Usage/Available
 		// Commands/Flags 等标签是英文，与全中文要求不符）
 		Example: `  datadict run --platform seaf              一键采集 seaf 平台（内置数据源，无需配置文件）
+  datadict run --platform im                一键采集 im 平台（内置数据源，自动发现地址与凭据）
   datadict run --platform seaf --platform-check
-                                            仅检查 seaf 平台连通性与账号密码，不采集
+                                            仅检查平台各数据源连通性与账号密码，不采集
   datadict run -c ./datadict.yaml           按配置文件采集
   datadict validate -c ./datadict.yaml      校验配置与连通性
   datadict version                          查看版本`,
