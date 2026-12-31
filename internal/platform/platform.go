@@ -131,27 +131,53 @@ func readSecretKey(namespace, name, key string) (string, error) {
 
 func init() {
 	register("seaf", seafPreset)
-	register("im", imPreset)
+	register("im", func() Preset { return imPreset("im", imCluster1) })
+	register("im2", func() Preset { return imPreset("im2", imCluster2) })
+}
+
+// imCluster 定义一套 im 环境的四源 ClusterIP（两套环境同部署模板、凭据
+// 完全一致，仅 ClusterIP 与 MySQL 库清单不同）。
+type imCluster struct {
+	mysql, mongo, redis, es string
+}
+
+// imCluster1 ccwork-im-01 节点环境（MySQL 11 业务库，Redis 5.0.12）。
+var imCluster1 = imCluster{
+	mysql: "10.99.166.232",
+	mongo: "10.105.255.62",
+	redis: "10.111.244.87",
+	es:    "10.105.243.103",
+}
+
+// imCluster2 192.168.199.23 节点环境（MySQL 12 业务库，多 db_jarvis；
+// Redis 6.2.19 在基线内）。
+var imCluster2 = imCluster{
+	mysql: "10.104.20.213",
+	mongo: "10.106.98.80",
+	redis: "10.105.193.137",
+	es:    "10.103.168.119",
 }
 
 // imPreset im 平台（ccwork-360 命名空间：mysql/mongo/redis/es）。
-// 凭据统一走集群 Secret ccwork-password（含 MySQL/Redis 两键）与
-// ccwork-extra-password（Mongo/ES 两键——原 Secret 无此二键，部署时
-// 用 kubectl 创建，见 README 或 init 提示）：
-//   - MySQL: root（MySQL 5.7.43）
-//   - Mongo: kookk（Mongo 3.6.21 副本集；凭据在应用 ConfigMap，收进
-//     ccwork-extra-password/mongo-password）
-//   - Redis: （Redis 5.0.12，低于 go-redis v9 声明的 6.0+ 基线，
-//     RESP2 兼容，platform-check 实测为准）
-//   - ES: elastic（7.16.2），ccwork-extra-password/es-password
+// 两套环境（im/im2）凭据完全一致（同一部署模板+同一初始化脚本），
+// 统一走集群 Secret ccwork-password（MySQL/Redis 键）与
+// ccwork-extra-password（Mongo/ES 键——原 Secret 无此二键，各环境
+// 分别执行一次 kubectl 创建）：
+//   - MySQL: root（5.7.43）
+//   - Mongo: kookk（3.6.21 副本集；凭据在应用 ConfigMap）
+//   - Redis: （im=5.0.12 低于 go-redis v9 声明基线 RESP2 兼容、
+//     im2=6.2.19 在基线内，platform-check 实测为准）
+//   - ES: elastic（7.16.2）
 //
 // Mongo/ES 密码含 $、!、& 特殊字符，不经 ${VAR} 文本展开误判，走
 // ResolveEnv 的 Secret 兜底通道（与 seaf 同机制）。
 //
 // 地址用 ClusterIP（与 seaf 同理：宿主机可达 ClusterIP、不可解析 Service DNS）。
-func imPreset() Preset {
+// MySQL 库清单不设 include：两环境各自 SHOW DATABASES 有差（im2 多
+// db_jarvis），全量采集 + 内置系统库跳过即可自适应。
+func imPreset(name string, c imCluster) Preset {
 	p := Preset{
-		Description: "im 平台（ccwork-360 命名空间：mysql/mongo/redis/es）",
+		Description: fmt.Sprintf("im 平台 %s 实例（ccwork-360 命名空间：mysql/mongo/redis/es）", name),
 		RequiredEnv: []string{"MYSQL_ROOT_PASSWORD", "REDIS_PASSWORD", "IM_MONGO_PASSWORD", "IM_ES_PASSWORD"},
 		SecretRefs: map[string]SecretRef{
 			"MYSQL_ROOT_PASSWORD": {Namespace: "ccwork-360", Name: "ccwork-password", Key: "MYSQL_ROOT_PASSWORD"},
@@ -161,40 +187,37 @@ func imPreset() Preset {
 		},
 		Sources: []config.DataSource{
 			{
-				Name: "im-mysql",
-				Type: "mysql",
-				Host: "10.99.166.232", // mysql-server.ccwork-360.svc
-				Port: 3306,
-				User: "root",
+				Name:     name + "-mysql",
+				Type:     "mysql",
+				Host:     c.mysql, // mysql-server.ccwork-360.svc
+				Port:     3306,
+				User:     "root",
 				Password: "${MYSQL_ROOT_PASSWORD}",
-				// 11 个业务库（db_audit/db_ccwork/db_cloud/db_cloud_cabinet/
-				// db_dimensions/db_group/db_open/db_plugin/db_rag/db_stat/guac）
-				// 全采：include 留空 + 内置系统库跳过即可
 			},
 			{
-				Name: "im-mongo",
-				Type: "mongo",
-				Host: "10.105.255.62", // mongodb-server.ccwork-360.svc
-				Port: 27017,
-				User: "kookk",
+				Name:     name + "-mongo",
+				Type:     "mongo",
+				Host:     c.mongo, // mongodb-server.ccwork-360.svc
+				Port:     27017,
+				User:     "kookk",
 				Password: "${IM_MONGO_PASSWORD}",
 				AuthSource: "admin",
 				ExcludeDatabases: []string{`^(admin|local|config)$`},
 			},
 			{
-				Name: "im-redis",
-				Type: "redis",
-				Mode: "standalone",
-				Host: "10.111.244.87", // redis-server.ccwork-360.svc
-				Port: 6379,
+				Name:     name + "-redis",
+				Type:     "redis",
+				Mode:     "standalone",
+				Host:     c.redis, // redis-server.ccwork-360.svc
+				Port:     6379,
 				Password: "${REDIS_PASSWORD}",
-				// Redis 5.0：DB nil → 默认 -1 遍历所有 db
+				// DB nil → 默认 -1 遍历所有 db
 			},
 			{
-				Name: "im-es",
-				Type: "es",
-				Addresses: []string{"http://10.105.243.103:9200"}, // elasticsearch-server.ccwork-360.svc
-				User: "elastic",
+				Name:     name + "-es",
+				Type:     "es",
+				Addresses: []string{"http://" + c.es + ":9200"}, // elasticsearch-server.ccwork-360.svc
+				User:     "elastic",
 				Password: "${IM_ES_PASSWORD}",
 				ExcludeIndices: []string{`^\..*`},
 			},
