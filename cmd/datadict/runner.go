@@ -32,6 +32,10 @@ func buildPlatformConfig(name string, logger *slog.Logger) *config.Config {
 		logger.Error("platform error", "err", err)
 		return nil
 	}
+	if err := preset.ResolveServiceDNS(); err != nil {
+		logger.Error("platform 地址发现失败", "platform", name, "err", err)
+		return nil
+	}
 	if err := preset.ResolveEnv(); err != nil {
 		logger.Error("platform 凭据解析失败", "platform", name, "err", err)
 		return nil

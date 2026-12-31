@@ -21,6 +21,17 @@ type SecretRef struct {
 	Key       string
 }
 
+// ServiceDNSRef 一个数据源地址的集群 Service 发现来源。
+// 运行时经 kubectl 查询 Service 的 ClusterIP，拼出 host（环境变量
+// IM_*_HOST 设置时优先，跳过发现）。
+type ServiceDNSRef struct {
+	Env       string // 解析结果写入的环境变量名
+	Namespace string
+	Service   string
+	Port      int
+	Scheme    string // ES 需 http:// 前缀；MySQL/Mongo/Redis 留空
+}
+
 // Preset 一个平台的内置数据源清单。
 type Preset struct {
 	// Description 平台说明（帮助信息展示）
@@ -35,6 +46,10 @@ type Preset struct {
 	// 环境变量缺失时自动经 kubectl 从这里取值（master 节点宿主机有 kubectl
 	// 与权限；Pod 内通常已有 envFrom 注入，此通道作为兜底）。
 	SecretRefs map[string]SecretRef
+	// ServiceDNS 数据源地址的集群 Service 发现清单（运行时经 kubectl
+	// 查询 ClusterIP 写入对应环境变量；环境变量已设置时跳过——用户
+	// 显式指定优先）。
+	ServiceDNS []ServiceDNSRef
 }
 
 // presets 内置平台注册表。
@@ -66,6 +81,35 @@ func Get(name string) (Preset, error) {
 		return Preset{}, fmt.Errorf("未内置的平台 %q（可用: %v）", name, Names())
 	}
 	return fn(), nil
+}
+
+// ResolveServiceDNS 数据源地址自动发现：对每个 ServiceDNSRef，若其目标
+// 环境变量已设置则跳过（用户显式指定优先）；否则经 kubectl 查询 Service
+// 的 ClusterIP，按 Scheme+host:port 格式写入环境变量。
+// kubectl 不可用或 Service 不存在时返回错误（列明缺失项）。
+func (p Preset) ResolveServiceDNS() error {
+	for _, ref := range p.ServiceDNS {
+		if os.Getenv(ref.Env) != "" {
+			continue // 用户显式指定，优先
+		}
+		out, err := exec.Command("kubectl", "get", "svc", "-n", ref.Namespace, ref.Service,
+			"-o", "jsonpath={.spec.clusterIP}").Output()
+		if err != nil {
+			return fmt.Errorf("发现 %s 地址失败（kubectl get svc %s/%s）: %w", ref.Env, ref.Namespace, ref.Service, err)
+		}
+		ip := strings.TrimSpace(string(out))
+		if ip == "" || ip == "None" {
+			return fmt.Errorf("Service %s/%s 的 ClusterIP 无效（%q）", ref.Namespace, ref.Service, ip)
+		}
+		host := fmt.Sprintf("%s:%d", ip, ref.Port)
+		if ref.Scheme != "" {
+			host = ref.Scheme + "://" + host
+		}
+		if err := os.Setenv(ref.Env, host); err != nil {
+			return fmt.Errorf("set env %s: %w", ref.Env, err)
+		}
+	}
+	return nil
 }
 
 // ResolveEnv 保证 RequiredEnv 全部可用：
@@ -149,16 +193,15 @@ func init() {
 // Mongo/ES 密码含 $、!、& 特殊字符，不经 ${VAR} 文本展开误判，走
 // ResolveEnv 的 Secret 兜底通道（与 seaf 同机制）。
 //
-// 地址：ClusterIP 每环境部署时动态分配，不内置——环境变量
-// IM_MYSQL_HOST / IM_MONGO_HOST / IM_REDIS_HOST / IM_ES_HOST 必填
-// （也接受 Service DNS 域名，Pod 内执行时用域名免维护）。
+// 地址：ClusterIP 每环境部署时动态分配，不内置——通过 ServiceDNS
+// 发现机制在运行时向当前集群查询（HostFill），零配置适配任意环境；
+// 环境变量 IM_*_HOST 设置时优先（覆盖自动发现）。
 // MySQL 库清单不设 include：各环境 SHOW DATABASES 有差（如 im2 多
 // db_jarvis），全量采集 + 内置系统库跳过即可自适应。
 func imPreset(name string) Preset {
 	p := Preset{
 		Description: fmt.Sprintf("im 平台 %s 实例（ccwork-360 命名空间：mysql/mongo/redis/es）", name),
 		RequiredEnv: []string{
-			"IM_MYSQL_HOST", "IM_MONGO_HOST", "IM_REDIS_HOST", "IM_ES_HOST",
 			"MYSQL_ROOT_PASSWORD", "REDIS_PASSWORD", "IM_MONGO_PASSWORD", "IM_ES_PASSWORD",
 		},
 		SecretRefs: map[string]SecretRef{
@@ -166,6 +209,13 @@ func imPreset(name string) Preset {
 			"REDIS_PASSWORD":      {Namespace: "ccwork-360", Name: "ccwork-password", Key: "REDIS_PASSWORD"},
 			"IM_MONGO_PASSWORD":   {Namespace: "ccwork-360", Name: "ccwork-extra-password", Key: "mongo-password"},
 			"IM_ES_PASSWORD":      {Namespace: "ccwork-360", Name: "ccwork-extra-password", Key: "es-password"},
+		},
+		// ServiceDNS：运行时向当前集群查询 Service 的 ClusterIP
+		ServiceDNS: []ServiceDNSRef{
+			{Env: "IM_MYSQL_HOST", Namespace: "ccwork-360", Service: "mysql-server", Port: 3306, Scheme: ""},
+			{Env: "IM_MONGO_HOST", Namespace: "ccwork-360", Service: "mongodb-server", Port: 27017, Scheme: ""},
+			{Env: "IM_REDIS_HOST", Namespace: "ccwork-360", Service: "redis-server", Port: 6379, Scheme: ""},
+			{Env: "IM_ES_HOST", Namespace: "ccwork-360", Service: "elasticsearch-server", Port: 9200, Scheme: "http"},
 		},
 		Sources: []config.DataSource{
 			{
