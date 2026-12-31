@@ -262,35 +262,39 @@ func imPreset(name string) Preset {
 }
 
 // seafPreset seaf 智能体平台：component 命名空间的四类组件数据源。
-// k8s Secret abop-secrets envFrom 注入 Pod 环境变量后，${VAR} 展开取值。
-// （im 平台后续接入时在此注册新的 preset 函数。）
+// 凭据经 Secret 兜底通道（abop-secrets 含 MySQL/Mongo/Redis 三键；
+// ES 密码在 global-secrets/elastic-password——abop-secrets 里的
+// ELASTICSEARCH_PASSWORD 与实际不符，ES 实际是 8.17.0，以 StatefulSet
+// 注入的 ELASTIC_PASSWORD 为准）。
 //
-// 地址用 ClusterIP 而非 Service DNS：工具也支持在宿主机（master 节点）
-// 执行，宿主机不在集群 DNS（coredns）里解析不了 *.svc 域名，但 calico
-// 路由可达 ClusterIP；单机集群 IP 固定稳定。集群扩多节点后如需 Service
-// DNS，把 Host/Addresses 改回 *.component.svc 即可（Pod 内两种都通）。
+// 地址：与 im 同机制，运行时经 kubectl 查询 Service 的 ClusterIP 自动
+// 发现（SEAF_*_HOST 环境变量设置时优先），零配置适配任意 seaf 环境；
+// 环境变量未设置且 kubectl 查询失败时报错（不再内置 ClusterIP——
+// 每环境部署时动态分配，写死换环境/重建集群即失效）。
 func seafPreset() Preset {
 	p := Preset{
 		Description: "seaf 智能体平台（component 命名空间：mysql/mongo/redis/es）",
 		RequiredEnv: []string{"MYSQL_USER", "MYSQL_PASSWORD", "MONGODB_USERNAME", "MONGODB_PASSWORD", "REDIS_PASSWORD", "ELASTIC_PASSWORD"},
-		// 凭据兜底通道：环境变量缺失时经 kubectl 从对应 Secret 读取。
-		// 注意 ES 密码在 global-secrets/elastic-password（abop-secrets 里的
-		// ELASTICSEARCH_PASSWORD 与实际不符——ES 实际是 8.17.0，密码以
-		// StatefulSet 注入的 ELASTIC_PASSWORD 为准）。
 		SecretRefs: map[string]SecretRef{
-			"MYSQL_USER":             {Namespace: "component", Name: "abop-secrets", Key: "MYSQL_USER"},
-			"MYSQL_PASSWORD":         {Namespace: "component", Name: "abop-secrets", Key: "MYSQL_PASSWORD"},
-			"MONGODB_USERNAME":       {Namespace: "component", Name: "abop-secrets", Key: "MONGODB_USERNAME"},
-			"MONGODB_PASSWORD":       {Namespace: "component", Name: "abop-secrets", Key: "MONGODB_PASSWORD"},
-			"REDIS_PASSWORD":         {Namespace: "component", Name: "abop-secrets", Key: "REDIS_PASSWORD"},
-			"ELASTIC_PASSWORD":       {Namespace: "component", Name: "global-secrets", Key: "elastic-password"},
+			"MYSQL_USER":        {Namespace: "component", Name: "abop-secrets", Key: "MYSQL_USER"},
+			"MYSQL_PASSWORD":    {Namespace: "component", Name: "abop-secrets", Key: "MYSQL_PASSWORD"},
+			"MONGODB_USERNAME":  {Namespace: "component", Name: "abop-secrets", Key: "MONGODB_USERNAME"},
+			"MONGODB_PASSWORD":  {Namespace: "component", Name: "abop-secrets", Key: "MONGODB_PASSWORD"},
+			"REDIS_PASSWORD":    {Namespace: "component", Name: "abop-secrets", Key: "REDIS_PASSWORD"},
+			"ELASTIC_PASSWORD":  {Namespace: "component", Name: "global-secrets", Key: "elastic-password"},
+		},
+		ServiceDNS: []ServiceDNSRef{
+			{Env: "SEAF_MYSQL_HOST", Namespace: "component", Service: "agent-mysql", Port: 3306, Scheme: ""},
+			{Env: "SEAF_MONGO_HOST", Namespace: "component", Service: "agent-mongo", Port: 27017, Scheme: ""},
+			{Env: "SEAF_REDIS_HOST", Namespace: "component", Service: "agent-redis", Port: 6379, Scheme: ""},
+			{Env: "SEAF_ES_HOST", Namespace: "component", Service: "zsk-elasticsearch", Port: 9200, Scheme: "http"},
 		},
 	}
 	p.Sources = []config.DataSource{
 			{
 				Name: "seaf-mysql",
 				Type: "mysql",
-				Host: "10.96.102.94", // agent-mysql.component.svc
+				Host: "${SEAF_MYSQL_HOST}",
 				Port: 3306,
 				User: "${MYSQL_USER}",
 				// 密码经 ${VAR} 展开：环境变量缺失在配置校验阶段报错
@@ -300,7 +304,7 @@ func seafPreset() Preset {
 			{
 				Name: "seaf-mongo",
 				Type: "mongo",
-				Host: "10.103.156.82", // agent-mongo.component.svc
+				Host: "${SEAF_MONGO_HOST}",
 				Port: 27017,
 				User: "${MONGODB_USERNAME}",
 				Password: "${MONGODB_PASSWORD}",
@@ -311,7 +315,7 @@ func seafPreset() Preset {
 				Name: "seaf-redis",
 				Type: "redis",
 				Mode: "standalone",
-				Host: "10.109.145.103", // agent-redis.component.svc
+				Host: "${SEAF_REDIS_HOST}",
 				Port: 6379,
 				Password: "${REDIS_PASSWORD}",
 				// DB nil = 未配置 → 默认 -1 遍历所有 db（§5.1）
@@ -319,7 +323,7 @@ func seafPreset() Preset {
 			{
 				Name: "seaf-es",
 				Type: "es",
-				Addresses: []string{"http://10.97.149.0:9200"}, // zsk-elasticsearch.component.svc
+				Addresses: []string{"http://${SEAF_ES_HOST}:9200"},
 				// 实际为 ES 8.17.0（非 7.16.2）；用户名固定 elastic，
 				// 密码取 StatefulSet 真实注入的 ELASTIC_PASSWORD
 				User: "elastic",
