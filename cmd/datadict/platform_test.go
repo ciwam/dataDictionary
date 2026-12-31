@@ -19,7 +19,8 @@ func TestPlatformRowCountModeNotOff(t *testing.T) {
 	for k, v := range envs {
 		t.Setenv(k, v)
 	}
-	cfg := buildPlatformConfig("seaf", slog.New(slog.DiscardHandler))
+	cfg, cleanup := buildPlatformConfig("seaf", slog.New(slog.DiscardHandler))
+	defer cleanup()
 	if cfg == nil {
 		t.Fatal("buildPlatformConfig failed")
 	}

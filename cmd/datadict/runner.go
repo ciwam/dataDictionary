@@ -20,25 +20,23 @@ import (
 )
 
 // buildPlatformConfig 从内置平台预设构造 Config。凭据解析顺序：
-// 环境变量（Pod envFrom 注入）→ kubectl 从集群 Secret 兜底读取（宿主机场景），
-// 两处都取不到才报错。
-// 不走「marshal 成 YAML 再 LoadBytes 解析」：yaml.Marshal 会把零值字段
-// （estimate_row_count: false 等）一并输出，LoadBytes 的 deprecated 键
-// 检测会把 row_count_mode 强制置 off，行数全部丢失。直接对 Sources 做
-// ${VAR} 环境变量替换后原样使用（LoadBytes 的展开只服务配置文件路径）。
-func buildPlatformConfig(name string, logger *slog.Logger) *config.Config {
+// 环境变量（Pod envFrom 注入）→ kubectl 从集群 Secret 兜底读取（宿主机
+// 场景；临时 Secret 缺失时自动创建）。返回 cleanup 供调用方在进程结束
+// 前删除临时创建的 Secret（凭据不在集群 etcd 持久留存）。
+func buildPlatformConfig(name string, logger *slog.Logger) (*config.Config, func()) {
 	preset, err := platform.Get(name)
 	if err != nil {
 		logger.Error("platform error", "err", err)
-		return nil
+		return nil, nil
 	}
 	if err := preset.ResolveServiceDNS(); err != nil {
 		logger.Error("platform 地址发现失败", "platform", name, "err", err)
-		return nil
+		return nil, nil
 	}
-	if err := preset.ResolveEnv(); err != nil {
+	cleanup, err := preset.ResolveEnv()
+	if err != nil {
 		logger.Error("platform 凭据解析失败", "platform", name, "err", err)
-		return nil
+		return nil, nil
 	}
 	// ${VAR} 占位符 → 环境变量值（ResolveEnv 已保证全部可解析）
 	for i := range preset.Sources {
@@ -51,7 +49,8 @@ func buildPlatformConfig(name string, logger *slog.Logger) *config.Config {
 	// deprecated 键检测——两者对预设场景均不适用）
 	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
 		logger.Error("platform config invalid", "err", err)
-		return nil
+		cleanup()
+		return nil, nil
 	}
 	// 全局 mysql/mongo 默认值注入各源（与配置文件路径的 applyDefaults 同口径）
 	for i := range cfg.Sources {
@@ -63,7 +62,7 @@ func buildPlatformConfig(name string, logger *slog.Logger) *config.Config {
 			*sc = mongo.SetDefaults(*sc, cfg.Mongo)
 		}
 	}
-	return cfg
+	return cfg, cleanup
 }
 
 // applyDefaults 把全局默认值注入各数据源配置。

@@ -247,8 +247,10 @@ func newRunCmd() *cobra.Command {
 			// 密码从 Pod 环境变量取（k8s Secret envFrom 注入）；缺失的环境变量
 			// 在此处一次性列出，避免 ${VAR} 展开阶段只报第一个
 			var cfg *config.Config
+			var platformCleanup func()
 			if platformName != "" {
-				cfg = buildPlatformConfig(platformName, logger)
+				var pc func()
+				cfg, pc = buildPlatformConfig(platformName, logger)
 				if cfg == nil {
 					os.Exit(2)
 				}
@@ -260,20 +262,25 @@ func newRunCmd() *cobra.Command {
 					if platformName == "im" && !platformCheck {
 						logger.Warn("im 预检未通过，回退 im2 命名重试", "from", "im", "to", "im2")
 						platformName = "im2"
-						cfg = buildPlatformConfig(platformName, logger)
+						cfg, pc = buildPlatformConfig(platformName, logger)
 						if cfg == nil {
+							pc()
 							os.Exit(2)
 						}
 						if ok := checkPlatform(cfg, platformName, logger); !ok {
+							pc()
 							os.Exit(2)
 						}
 					} else {
+						pc()
 						os.Exit(2)
 					}
 				}
 				if platformCheck {
+					pc() // 检查模式：完即清理临时凭据 Secret
 					return
 				}
+				platformCleanup = pc // 采集模式：进程结束前清理
 			} else {
 				var err error
 				cfg, err = config.Load(configPath)
@@ -407,6 +414,9 @@ func newRunCmd() *cobra.Command {
 			result, err := runner.Run(ctx, nil)
 			if err != nil {
 				logger.Error("collect failed", "err", err)
+				if platformCleanup != nil {
+					platformCleanup()
+				}
 				os.Exit(2)
 			}
 
@@ -421,12 +431,18 @@ func newRunCmd() *cobra.Command {
 			})
 			if err != nil {
 				logger.Error("render init failed", "err", err)
+				if platformCleanup != nil {
+					platformCleanup()
+				}
 				os.Exit(2)
 			}
 			report := buildReport(result)
 			files, err := r.Render(&result.Catalog, cfg.Output.Dir, cfg.Output.SingleFile, report)
 			if err != nil {
 				logger.Error("render failed", "err", err)
+				if platformCleanup != nil {
+					platformCleanup()
+				}
 				os.Exit(2)
 			}
 			for _, file := range files {
@@ -443,6 +459,9 @@ func newRunCmd() *cobra.Command {
 					allFailed = false
 					break
 				}
+			}
+			if platformCleanup != nil {
+				platformCleanup() // 清理临时凭据 Secret（凭据不在 etcd 持久留存）
 			}
 			if allFailed {
 				os.Exit(2)

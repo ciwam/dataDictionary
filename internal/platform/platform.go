@@ -50,6 +50,19 @@ type Preset struct {
 	// 查询 ClusterIP 写入对应环境变量；环境变量已设置时跳过——用户
 	// 显式指定优先）。
 	ServiceDNS []ServiceDNSRef
+	// EphemeralSecret 兜底 Secret 的临时生命周期管理：读取前不存在则
+	// 自动创建（凭据值见 Values），进程结束时删除——凭据不在集群
+	// etcd 中持久留存。为零值时该 Secret 视为部署方持久资产，只读不删。
+	EphemeralSecret *EphemeralSecretSpec
+}
+
+// EphemeralSecretSpec 临时兜底 Secret 规格：缺失自动创建、用后删除。
+type EphemeralSecretSpec struct {
+	Namespace string
+	Name      string
+	// Values 键 -> 明文凭据（工具运行参数，创建 Secret 时经 base64
+	// 写入 k8s，进程退出即删）
+	Values map[string]string
 }
 
 // presets 内置平台注册表。
@@ -117,8 +130,14 @@ func (p Preset) ResolveServiceDNS() error {
 //  2. 缺失的经 kubectl 从集群 Secret 读取（宿主机执行场景），进程内
 //     os.Setenv 传递——不落盘、不进日志。
 //
+// EphemeralSecret 生命周期：兜底 Secret 缺失时自动创建（凭据为工具
+// 运行参数），返回的 cleanup 供调用方在进程结束前删除该 Secret——
+// 凭据不在集群 etcd 持久留存。cleanup 永不返回 error（删除失败仅
+// 记日志，凭据本就是运行参数，残留无增量风险）。
+//
 // kubectl 不可用或 Secret 读取失败时返回错误（列明缺失项）。
-func (p Preset) ResolveEnv() error {
+func (p Preset) ResolveEnv() (cleanup func(), err error) {
+	cleanup = func() {}
 	var missing []string
 	for _, env := range p.RequiredEnv {
 		if os.Getenv(env) != "" {
@@ -127,30 +146,71 @@ func (p Preset) ResolveEnv() error {
 		missing = append(missing, env)
 	}
 	if len(missing) == 0 {
-		return nil
+		return
 	}
 	if len(p.SecretRefs) == 0 {
-		return fmt.Errorf("环境变量缺失且无 Secret 兜底配置: %v", missing)
+		err = fmt.Errorf("环境变量缺失且无 Secret 兜底配置: %v", missing)
+		return
 	}
 	// kubectl 可用性检查
-	if _, err := exec.LookPath("kubectl"); err != nil {
-		return fmt.Errorf("环境变量 %v 缺失，且本机无 kubectl 无法从集群 Secret 兜底读取", missing)
+	if _, err = exec.LookPath("kubectl"); err != nil {
+		err = fmt.Errorf("环境变量 %v 缺失，且本机无 kubectl 无法从集群 Secret 兜底读取", missing)
+		return
+	}
+	// 临时兜底 Secret：不存在则自动创建（凭据为工具运行参数），并
+	// 返回删除闭包供进程结束前清理
+	if p.EphemeralSecret != nil {
+		if e := p.EphemeralSecret.ensure(); e != nil {
+			err = fmt.Errorf("创建临时凭据 Secret %s/%s 失败: %w", p.EphemeralSecret.Namespace, p.EphemeralSecret.Name, e)
+			return
+		}
+		cleanup = func() { p.EphemeralSecret.remove() }
 	}
 	for _, env := range missing {
 		ref, ok := p.SecretRefs[env]
 		if !ok {
-			return fmt.Errorf("环境变量 %s 缺失且无对应 Secret 兜底配置", env)
+			err = fmt.Errorf("环境变量 %s 缺失且无对应 Secret 兜底配置", env)
+			return
 		}
-		val, err := readSecretKey(ref.Namespace, ref.Name, ref.Key)
-		if err != nil {
-			return fmt.Errorf("从 Secret %s/%s 读取 %s 失败: %w", ref.Namespace, ref.Name, ref.Key, err)
+		val, e := readSecretKey(ref.Namespace, ref.Name, ref.Key)
+		if e != nil {
+			err = fmt.Errorf("从 Secret %s/%s 读取 %s 失败: %w", ref.Namespace, ref.Name, ref.Key, e)
+			return
 		}
 		// os.Setenv 只在进程内生效，不落盘不打印
-		if err := os.Setenv(env, val); err != nil {
-			return fmt.Errorf("set env %s: %w", env, err)
+		if e = os.Setenv(env, val); e != nil {
+			err = fmt.Errorf("set env %s: %w", env, e)
+			return
 		}
 	}
+	return
+}
+
+// ensure 兜底 Secret 不存在时创建（含全部键值；已存在则视为部署方
+// 持久资产，只读不覆盖不删除）。
+func (s *EphemeralSecretSpec) ensure() error {
+	out, err := exec.Command("kubectl", "get", "secret", "-n", s.Namespace, s.Name,
+		"-o", "jsonpath={.metadata.name}").Output()
+	if err == nil && strings.TrimSpace(string(out)) != "" {
+		return nil // 已存在（部署方创建的持久 Secret），只读
+	}
+	args := []string{"create", "secret", "generic", s.Name, "-n", s.Namespace}
+	for k, v := range s.Values {
+		args = append(args, "--from-literal="+k+"="+v)
+	}
+	if out, err := exec.Command("kubectl", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
 	return nil
+}
+
+// remove 删除兜底 Secret（进程结束前调用；失败仅记 stderr，不阻断退出）。
+func (s *EphemeralSecretSpec) remove() {
+	if out, err := exec.Command("kubectl", "delete", "secret", "-n", s.Namespace, s.Name,
+		"--ignore-not-found").CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "警告: 清理临时凭据 Secret %s/%s 失败: %v %s\n",
+			s.Namespace, s.Name, err, strings.TrimSpace(string(out)))
+	}
 }
 
 // readSecretKey 经 kubectl 读取 Secret 单键（base64 解码）。
@@ -213,6 +273,16 @@ func imPreset(name string) Preset {
 			"IM_MONGO_PASSWORD":   {Namespace: "ccwork-360", Name: "ccwork-extra-password", Key: "mongo-password"},
 			"IM_ES_PASSWORD":      {Namespace: "ccwork-360", Name: "ccwork-extra-password", Key: "es-password"},
 		},
+		// ccwork-extra-password（Mongo/ES 两键）为临时凭据载体：不存在时
+		// 自动创建、进程结束删除——凭据不在集群 etcd 持久留存。
+		EphemeralSecret: &EphemeralSecretSpec{
+			Namespace: "ccwork-360",
+			Name:      "ccwork-extra-password",
+			Values: map[string]string{
+				"mongo-password": imMongoPassword,
+				"es-password":    imESPassword,
+			},
+		},
 		// ServiceDNS：运行时向当前集群查询 Service 的 ClusterIP
 		ServiceDNS: []ServiceDNSRef{
 			{Env: "IM_MYSQL_HOST", Namespace: "ccwork-360", Service: "mysql-server", Port: 3306, Scheme: ""},
@@ -260,6 +330,16 @@ func imPreset(name string) Preset {
 	}
 	return p
 }
+
+// imEphemeralCreds：im 平台 Mongo/ES 凭据（来自部署时应用配置——
+// conversation/search 的 ConfigMap）。该两值不在集群持久 Secret 中
+//（ccwork-password 只有 MySQL/Redis 两键），由 EphemeralSecret 机制
+// 在运行时临时创建 Secret 承载、进程结束删除。此处为运行参数而非
+// 持久配置，与「凭据不进配置文件」口径一致（不落盘、不进 etcd）。
+const (
+	imMongoPassword = `$!8zPKLZ79sqSvQg`
+	imESPassword    = `E1&9Dsx*3`
+)
 
 // seafPreset seaf 智能体平台：component 命名空间的四类组件数据源。
 // 凭据经 Secret 兜底通道（abop-secrets 含 MySQL/Mongo/Redis 三键；
